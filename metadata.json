@@ -1,0 +1,6 @@
+{
+  "name": "VibraLab — Laboratorio de Frecuencias, Sub-Bass y DSP",
+  "description": "Aplicación web interactiva para probar frecuencias de resonancia, efectos Subwoofer, Super-Woofer Loud, Surround, Tremor, Caja, 16 tambores, 12 platillos y 24 ajustes vocales con arquitectura paralela anti-recorte.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
