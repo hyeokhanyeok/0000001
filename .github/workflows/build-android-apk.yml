@@ -1,0 +1,60 @@
+name: Build Native Android APK (VibraLab)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'android/**'
+      - '.github/workflows/build-android-apk.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Build Native Android APK
+        working-directory: android
+        run: gradle assembleDebug --stacktrace
+
+      - name: Rename APK
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk VibraLab.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VibraLab-APK
+          path: VibraLab.apk
+
+      - name: Publish APK to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: android-v1.${{ github.run_number }}
+          name: VibraLab Android APK (Build #${{ github.run_number }})
+          body: |
+            Aplicación nativa de Android (Kotlin + Jetpack Compose + DynamicsProcessing).
+            Toca **VibraLab.apk** abajo para descargar e instalar directamente en tu teléfono Android.
+
+            **Para mantenerla siempre activa sobre el audio del sistema:**
+            1. Instala `VibraLab.apk` y ábrela.
+            2. Pulsa **Sin límite batería** en la barra superior.
+            3. (Opcional) Pulsa **Activar espectro vivo** para ver las barras FFT reales.
+            4. (Opcional) Si alguna app no expone su sesión de audio, recuerda que Android sin root puede limitar efectos en audio protegido.
+          files: VibraLab.apk
+          make_latest: "true"
