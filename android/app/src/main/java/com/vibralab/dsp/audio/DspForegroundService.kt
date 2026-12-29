@@ -19,16 +19,22 @@ import com.vibralab.dsp.MainActivity
 import com.vibralab.dsp.R
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.sin
 
 class DspForegroundService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var engine: SystemDspEngine
     private var receiverRegistered = false
+    private var lfoJob: Job? = null
 
     private val sessionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -61,14 +67,54 @@ class DspForegroundService : Service() {
         scope.launch {
             DspRepository.state.collectLatest { st ->
                 engine.applyState(st)
+                updateLfoLoop(st)
                 updateNotification()
+            }
+        }
+    }
+
+    private fun updateLfoLoop(state: DspState) {
+        val needsLfo = !state.bypassed && (
+            (state.tremor.enabled && state.tremor.rateHz > 0.1f && state.tremor.depth > 0.02f) ||
+                (state.woofer.active && state.woofer.pulseHz > 0.1f) ||
+                (state.surround.orbitEnabled && state.surround.orbitRateHz > 0.04f)
+            )
+        if (!needsLfo) {
+            lfoJob?.cancel()
+            lfoJob = null
+            return
+        }
+        if (lfoJob?.isActive == true) return
+        lfoJob = scope.launch {
+            val startNs = System.nanoTime()
+            while (true) {
+                val st = DspRepository.state.value
+                val t = (System.nanoTime() - startNs) / 1_000_000_000.0
+                val tremorVal = if (st.tremor.enabled && st.tremor.rateHz > 0.1f) {
+                    val phase = (t * st.tremor.rateHz) % 1.0
+                    when (st.tremor.waveform) {
+                        "square" -> if (phase < 0.5) 1f else -1f
+                        "sawtooth" -> (phase * 2.0 - 1.0).toFloat()
+                        "seismic" -> (sin(phase * 2.0 * PI) * 0.7 + sin(phase * 6.0 * PI) * 0.3).toFloat()
+                        else -> sin(phase * 2.0 * PI).toFloat()
+                    }
+                } else 0f
+                val pulseVal = if (st.woofer.active && st.woofer.pulseHz > 0.1f) {
+                    abs(sin(t * st.woofer.pulseHz * PI)).toFloat()
+                } else 0f
+                val orbitVal = if (st.surround.orbitEnabled && st.surround.orbitRateHz > 0.04f) {
+                    ((sin(t * st.surround.orbitRateHz * 2.0 * PI) + 1.0) * 0.5).toFloat()
+                } else 0f
+
+                engine.applyState(st, tremorVal, pulseVal, orbitVal)
+                delay(75L)
             }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_TOGGLE_DSP -> DspRepository.updateState { it.copy(enabled = !it.enabled) }
+            ACTION_TOGGLE_DSP -> DspRepository.updateState { it.copy(bypassed = !it.bypassed) }
             ACTION_RESET_ZERO -> DspRepository.resetToZero()
             ACTION_REFRESH_VISUALIZER -> engine.ensureVisualizer()
             ACTION_STOP_SERVICE -> {
@@ -81,6 +127,7 @@ class DspForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        lfoJob?.cancel()
         unregisterSessionReceiver()
         engine.release()
         scope.cancel()
@@ -95,12 +142,7 @@ class DspForegroundService : Service() {
             addAction(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION)
             addAction(AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION)
         }
-        ContextCompat.registerReceiver(
-            this,
-            sessionReceiver,
-            filter,
-            ContextCompat.RECEIVER_EXPORTED
-        )
+        ContextCompat.registerReceiver(this, sessionReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
         receiverRegistered = true
     }
 
@@ -112,11 +154,7 @@ class DspForegroundService : Service() {
 
     private fun startForegroundCompat(notification: Notification) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-            )
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
@@ -142,37 +180,31 @@ class DspForegroundService : Service() {
 
     private fun buildNotification(state: DspState): Notification {
         val openIntent = PendingIntent.getActivity(
-            this, 0,
-            Intent(this, MainActivity::class.java),
+            this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val toggleIntent = PendingIntent.getService(
-            this, 1,
-            Intent(this, DspForegroundService::class.java).setAction(ACTION_TOGGLE_DSP),
+            this, 1, Intent(this, DspForegroundService::class.java).setAction(ACTION_TOGGLE_DSP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val resetIntent = PendingIntent.getService(
-            this, 2,
-            Intent(this, DspForegroundService::class.java).setAction(ACTION_RESET_ZERO),
+            this, 2, Intent(this, DspForegroundService::class.java).setAction(ACTION_RESET_ZERO),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-
-        val status = DspRepository.status.value
-        val subtitle = if (state.enabled) {
-            "${state.countActiveControls()} ajustes activos · ${status.statusMessage}"
+        val subtitle = if (!state.bypassed) {
+            "${state.countActiveModules()} módulos activos · ${DspRepository.status.value.statusMessage}"
         } else {
             "Bypass activo — toca para reactivar"
         }
-
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setContentTitle(if (state.enabled) "VibraLab DSP activo" else "VibraLab DSP en pausa")
+            .setContentTitle(if (!state.bypassed) "VibraLab DSP activo" else "VibraLab DSP en pausa")
             .setContentText(subtitle)
             .setContentIntent(openIntent)
             .setOngoing(true)
             .setSilent(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
-            .addAction(0, if (state.enabled) "Pausar" else "Activar", toggleIntent)
+            .addAction(0, if (!state.bypassed) "Bypass" else "Activar", toggleIntent)
             .addAction(0, "Todo en 0", resetIntent)
             .build()
     }

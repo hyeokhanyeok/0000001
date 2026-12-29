@@ -31,7 +31,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.vibralab.dsp.audio.DspState
-import com.vibralab.dsp.audio.EQ32_FREQS
+import com.vibralab.dsp.audio.EQ32_ISO_FREQS
 import kotlin.math.ln
 
 @Composable
@@ -41,9 +41,7 @@ fun SpectrumCanvas(
     visualizerActive: Boolean,
     modifier: Modifier = Modifier
 ) {
-    val curve = remember(state) {
-        if (state.enabled) state.computeCombinedEq32Bands() else FloatArray(32)
-    }
+    val curve = remember(state) { state.computeCombinedDisplayCurve() }
 
     Column(
         modifier = modifier
@@ -66,8 +64,8 @@ fun SpectrumCanvas(
                 letterSpacing = 0.8.sp
             )
             Text(
-                text = "±18 dB",
-                color = StudioColors.Amber,
+                text = if (state.bypassed) "BYPASS" else "±18 dB",
+                color = if (state.bypassed) StudioColors.Muted else StudioColors.Amber,
                 fontFamily = FontFamily.Monospace,
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Medium
@@ -77,7 +75,7 @@ fun SpectrumCanvas(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(126.dp)
+                .height(118.dp)
                 .padding(top = 6.dp)
         ) {
             Canvas(modifier = Modifier.fillMaxSize()) {
@@ -85,7 +83,6 @@ fun SpectrumCanvas(
                 val h = size.height
                 val midY = h / 2f
 
-                // Horizontal dB grid lines (-12, -6, 0, +6, +12)
                 for (db in listOf(-12f, -6f, 0f, 6f, 12f)) {
                     val y = midY - (db / 18f) * (h * 0.45f)
                     drawLine(
@@ -96,10 +93,9 @@ fun SpectrumCanvas(
                     )
                 }
 
-                // Vertical log grid markers
-                val minLog = ln(20.0)
+                val minLog = ln(16.0)
                 val maxLog = ln(20000.0)
-                for (f in listOf(31.5f, 63f, 125f, 250f, 500f, 1000f, 2000f, 4000f, 8000f, 16000f)) {
+                for (f in listOf(20f, 40f, 80f, 160f, 315f, 630f, 1250f, 2500f, 5000f, 10000f)) {
                     val x = ((ln(f.toDouble()) - minLog) / (maxLog - minLog)).toFloat() * w
                     drawLine(
                         color = Color(0xFF1B202A),
@@ -109,16 +105,14 @@ fun SpectrumCanvas(
                     )
                 }
 
-                // Live FFT bars (if Visualizer permission granted)
-                val barCount = 32
-                val slotW = w / barCount
+                val slotW = w / 32f
                 val barW = (slotW * 0.62f).coerceAtLeast(2f)
-                for (i in 0 until barCount) {
+                for (i in 0 until 32) {
                     val amp = if (visualizerActive) fftBins.getOrElse(i) { 0f } else 0.03f
                     val barH = (amp * h * 0.9f).coerceAtLeast(2f)
                     val x = i * slotW + (slotW - barW) / 2f
                     val tint = when {
-                        i < 8 -> StudioColors.Amber.copy(alpha = if (visualizerActive) 0.42f else 0.14f)
+                        i < 8 -> StudioColors.Amber.copy(alpha = if (visualizerActive) 0.44f else 0.14f)
                         i < 16 -> StudioColors.Emerald.copy(alpha = if (visualizerActive) 0.36f else 0.12f)
                         i < 24 -> StudioColors.Violet.copy(alpha = if (visualizerActive) 0.36f else 0.12f)
                         else -> StudioColors.Cyan.copy(alpha = if (visualizerActive) 0.36f else 0.12f)
@@ -131,23 +125,21 @@ fun SpectrumCanvas(
                     )
                 }
 
-                // Woofer focus vertical indicator
-                if (state.enabled && state.wooferEnabled) {
-                    val wx = ((ln(state.wooferFreqHz.toDouble()) - minLog) / (maxLog - minLog))
+                if (!state.bypassed && state.woofer.active) {
+                    val wx = ((ln(state.woofer.freqHz.toDouble()) - minLog) / (maxLog - minLog))
                         .toFloat().coerceIn(0f, 1f) * w
                     drawLine(
-                        color = StudioColors.Amber.copy(alpha = 0.45f),
+                        color = StudioColors.Amber.copy(alpha = 0.5f),
                         start = Offset(wx, 0f),
                         end = Offset(wx, h),
                         strokeWidth = 2f
                     )
                 }
 
-                // Smooth 32-band EQ curve
                 val linePath = Path()
                 val fillPath = Path()
                 for (i in 0 until 32) {
-                    val x = ((ln(EQ32_FREQS[i].toDouble()) - minLog) / (maxLog - minLog))
+                    val x = ((ln(EQ32_ISO_FREQS[i].toDouble()) - minLog) / (maxLog - minLog))
                         .toFloat().coerceIn(0f, 1f) * w
                     val y = midY - (curve[i] / 18f) * (h * 0.45f)
                     if (i == 0) {
@@ -155,7 +147,7 @@ fun SpectrumCanvas(
                         fillPath.moveTo(x, midY)
                         fillPath.lineTo(x, y)
                     } else {
-                        val prevX = ((ln(EQ32_FREQS[i - 1].toDouble()) - minLog) / (maxLog - minLog))
+                        val prevX = ((ln(EQ32_ISO_FREQS[i - 1].toDouble()) - minLog) / (maxLog - minLog))
                             .toFloat().coerceIn(0f, 1f) * w
                         val prevY = midY - (curve[i - 1] / 18f) * (h * 0.45f)
                         val cx = (prevX + x) / 2f
@@ -168,7 +160,7 @@ fun SpectrumCanvas(
                     }
                 }
 
-                val activeColor = if (state.enabled) StudioColors.Amber else StudioColors.Muted
+                val activeColor = if (!state.bypassed) StudioColors.Amber else StudioColors.Muted
                 drawPath(
                     path = fillPath,
                     brush = Brush.verticalGradient(
@@ -192,7 +184,7 @@ fun SpectrumCanvas(
                 .padding(top = 4.dp),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            listOf("20Hz", "63Hz", "250Hz", "1kHz", "4kHz", "10kHz", "20kHz").forEach { lbl ->
+            listOf("16Hz", "63Hz", "250Hz", "1kHz", "4kHz", "10kHz", "20kHz").forEach { lbl ->
                 Text(
                     text = lbl,
                     color = StudioColors.Muted,

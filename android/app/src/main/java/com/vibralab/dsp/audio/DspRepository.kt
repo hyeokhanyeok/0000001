@@ -32,22 +32,16 @@ object DspRepository {
     fun updateState(transform: (DspState) -> DspState) {
         val next = transform(_state.value)
         _state.value = next
-        if (initialized) {
-            prefs.saveState(next)
-        }
+        if (initialized) prefs.saveState(next)
     }
 
     fun replaceState(next: DspState) {
         _state.value = next
-        if (initialized) {
-            prefs.saveState(next)
-        }
+        if (initialized) prefs.saveState(next)
     }
 
     fun resetToZero() {
-        val next = DspState.zeroBaseline(keepEnabled = _state.value.enabled).copy(
-            autoStartOnBoot = _state.value.autoStartOnBoot
-        )
+        val next = DspState.zeroBaseline(keepAutoStart = _state.value.autoStartOnBoot)
         replaceState(next)
     }
 
@@ -61,6 +55,17 @@ object DspRepository {
         val next = listOf(newPreset) + _presets.value
         _presets.value = next
         if (initialized) prefs.savePresets(next)
+    }
+
+    fun mergeImportedPresets(imported: List<NamedDspPreset>) {
+        if (imported.isEmpty()) return
+        val existingNames = _presets.value.map { it.name.lowercase() }.toSet()
+        val uniqueNew = imported.filter { it.name.lowercase() !in existingNames }
+        if (uniqueNew.isNotEmpty()) {
+            val next = uniqueNew + _presets.value
+            _presets.value = next
+            if (initialized) prefs.savePresets(next)
+        }
     }
 
     fun deletePreset(id: String) {
