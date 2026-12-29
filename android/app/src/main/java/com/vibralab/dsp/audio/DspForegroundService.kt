@@ -43,7 +43,7 @@ class DspForegroundService : Service() {
     private var lfoJob: Job? = null
 
     private val playbackCallback = object : AudioManager.AudioPlaybackCallback() {
-        override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
+        override fun onPlaybackConfigChanged(configs: List<AudioPlaybackConfiguration>) {
             // Re-apply effects whenever another app starts/changes audio playback!
             engine.applyState(DspRepository.state.value)
             updateNotification()

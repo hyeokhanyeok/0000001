@@ -302,7 +302,10 @@ class SystemDspEngine(private val context: Context) {
                 }
 
                 // Multi-band Compressor (4 or 2 bands)
-                val mbcBands = runCatching { dp.config.mbc.bandCount }.getOrDefault(0)
+                val mbcBands = runCatching {
+                    val cfg = dp.config
+                    if (cfg.isMbcInUse) cfg.mbcBandCount else 0
+                }.getOrDefault(0)
                 if (mbcBands > 0) {
                     val masterWet = state.masterComp.mix.coerceIn(0f, 100f) / 100f
                     val vocalCompThresh = state.vocalValue("compThresholdDb")
@@ -464,7 +467,9 @@ class SystemDspEngine(private val context: Context) {
         if (visualizer != null) releaseVisualizer()
         runCatching {
             val sizeRange = Visualizer.getCaptureSizeRange()
-            val captureSize = sizeRange.getOrElse(1) { 512 }.coerceAtMost(512)
+            val minSize = sizeRange.getOrElse(0) { 128 }
+            val maxSize = sizeRange.getOrElse(1) { 512 }
+            val captureSize = 512.coerceIn(minSize, maxSize)
             visualizer = Visualizer(vzSession).apply {
                 this.captureSize = captureSize
                 setDataCaptureListener(
