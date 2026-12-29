@@ -636,7 +636,18 @@ data class DspEngineStatus(
     val dspActive: Boolean = false,
     val globalAttached: Boolean = false,
     val activeSessions: Int = 0,
+    val localSessionId: Int = -1,
     val dualEqActive: Boolean = false,
     val visualizerActive: Boolean = false,
+    val dynamicsActive: Boolean = false,
+    val equalizerActive: Boolean = false,
+    val bassBoostActive: Boolean = false,
+    val virtualizerActive: Boolean = false,
+    val loudnessActive: Boolean = false,
+    val dumpPermissionGranted: Boolean = false,
+    val forceHwEq: Boolean = false,
+    val visualizerSessionId: Int = -1,
+    val engineSummary: String = "Iniciando...",
+    val lastError: String? = null,
     val statusMessage: String = "Iniciando motor nativo..."
 )

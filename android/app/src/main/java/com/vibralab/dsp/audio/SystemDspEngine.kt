@@ -5,47 +5,96 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.media.audiofx.BassBoost
 import android.media.audiofx.DynamicsProcessing
+import android.media.audiofx.Equalizer
+import android.media.audiofx.LoudnessEnhancer
 import android.media.audiofx.Virtualizer
 import android.media.audiofx.Visualizer
 import android.util.Log
 import androidx.core.content.ContextCompat
+import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.ln
 import kotlin.math.log10
 import kotlin.math.max
+import kotlin.math.roundToInt
 
 class SystemDspEngine(private val context: Context) {
 
     private class SessionEffects(
         val sessionId: Int,
         var dynamics: DynamicsProcessing? = null,
-        var hasPostEq: Boolean = false,
+        var dpPreBands: Int = 0,
+        var dpPostBands: Int = 0,
+        var equalizer: Equalizer? = null,
         var bassBoost: BassBoost? = null,
-        var virtualizer: Virtualizer? = null
+        var virtualizer: Virtualizer? = null,
+        var loudness: LoudnessEnhancer? = null,
+        var lastPreEq: FloatArray? = null,
+        var lastPreFreqs: FloatArray? = null,
+        var lastPostEq: FloatArray? = null,
+        var lastDpError: String? = null
     ) {
         fun release() {
             runCatching { dynamics?.release() }
+            runCatching { equalizer?.release() }
             runCatching { bassBoost?.release() }
             runCatching { virtualizer?.release() }
+            runCatching { loudness?.release() }
             dynamics = null
+            equalizer = null
             bassBoost = null
             virtualizer = null
+            loudness = null
+            lastPreEq = null
+            lastPreFreqs = null
+            lastPostEq = null
         }
     }
 
     private val sessions = LinkedHashMap<Int, SessionEffects>()
     private var visualizer: Visualizer? = null
+    private var visualizerSessionId: Int = -1
     private var globalAttached = false
+    private var localPlayerSessionId: Int = -1
+    private var forceHwEq: Boolean = false
     private var currentState: DspState = DspState.zeroBaseline()
+
+    fun setForceHwEq(enabled: Boolean) {
+        forceHwEq = enabled
+        sessions.values.forEach {
+            it.lastPreEq = null
+            it.lastPreFreqs = null
+            it.lastPostEq = null
+            applyToEffects(it, currentState, 0f, 0f, 0f)
+        }
+        publishStatus()
+    }
 
     fun attachGlobalSession(state: DspState) {
         currentState = state
-        attachSession(0, state)
+        attachSession(0, state, isLocalPlayer = false)
         ensureVisualizer()
         publishStatus()
     }
 
-    fun attachSession(sessionId: Int, state: DspState = currentState) {
+    fun attachLocalPlayerSession(sessionId: Int, state: DspState = currentState) {
+        if (sessionId <= 0) return
+        if (localPlayerSessionId > 0 && localPlayerSessionId != sessionId) {
+            detachSession(localPlayerSessionId)
+        }
+        localPlayerSessionId = sessionId
+        attachSession(sessionId, state, isLocalPlayer = true)
+    }
+
+    fun detachLocalPlayerSession() {
+        if (localPlayerSessionId > 0) {
+            detachSession(localPlayerSessionId)
+            localPlayerSessionId = -1
+            publishStatus()
+        }
+    }
+
+    fun attachSession(sessionId: Int, state: DspState = currentState, isLocalPlayer: Boolean = false) {
         currentState = state
         sessions[sessionId]?.let {
             applyToEffects(it, state, 0f, 0f, 0f)
@@ -54,45 +103,73 @@ class SystemDspEngine(private val context: Context) {
         }
 
         val bundle = SessionEffects(sessionId)
+        val priority = if (isLocalPlayer) 10000 else Int.MAX_VALUE / 2
 
-        // Try full Dual 32-band DynamicsProcessing (PreEQ=32 + MBC=4 + PostEQ=32 + Limiter)
-        runCatching {
-            val cfg = DynamicsProcessing.Config.Builder(
-                DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
-                2,
-                true, 32,
-                true, 4,
-                true, 32,
-                true
-            )
-                .setPreferredFrameDuration(10f)
-                .build()
-            bundle.dynamics = DynamicsProcessing(0, sessionId, cfg)
-            bundle.hasPostEq = true
-        }.onFailure {
-            // Safe fallback for HALs that limit total bands: single 32-band PreEQ + MBC=4 + Limiter
+        // 1) Try DynamicsProcessing with cascading HAL-safe band configurations:
+        //    Dual 32+32 -> Single 32 -> Single 16
+        val configs = listOf(
+            Triple(32, 4, 32),
+            Triple(32, 4, 0),
+            Triple(16, 2, 0)
+        )
+        for ((preCount, mbcCount, postCount) in configs) {
+            if (bundle.dynamics != null) break
             runCatching {
-                val cfgFallback = DynamicsProcessing.Config.Builder(
+                val cfg = DynamicsProcessing.Config.Builder(
                     DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
                     2,
-                    true, 32,
-                    true, 4,
-                    false, 0,
+                    preCount > 0, preCount,
+                    mbcCount > 0, mbcCount,
+                    postCount > 0, postCount,
                     true
                 )
                     .setPreferredFrameDuration(10f)
                     .build()
-                bundle.dynamics = DynamicsProcessing(0, sessionId, cfgFallback)
-                bundle.hasPostEq = false
+                val dp = DynamicsProcessing(priority, sessionId, cfg)
+                dp.enabled = !state.bypassed
+                bundle.dynamics = dp
+                bundle.dpPreBands = preCount
+                bundle.dpPostBands = postCount
+                bundle.lastDpError = null
             }.onFailure { err ->
-                Log.w(TAG, "DynamicsProcessing no disponible en sesión $sessionId: ${err.message}")
+                bundle.lastDpError = err.message ?: err.javaClass.simpleName
+                Log.w(TAG, "DynamicsProcessing (${preCount}/${postCount}) falló en sesión $sessionId: ${err.message}")
             }
         }
 
-        runCatching { bundle.bassBoost = BassBoost(0, sessionId) }
-        runCatching { bundle.virtualizer = Virtualizer(0, sessionId) }
+        // 2) Hardware Equalizer companion/fallback (works on almost all OEM ROMs!)
+        runCatching {
+            val eq = Equalizer(priority, sessionId)
+            eq.enabled = !state.bypassed
+            bundle.equalizer = eq
+        }.onFailure {
+            Log.w(TAG, "Equalizer no disponible en sesión $sessionId: ${it.message}")
+        }
 
-        if (bundle.dynamics != null || bundle.bassBoost != null || bundle.virtualizer != null) {
+        // 3) Hardware BassBoost
+        runCatching {
+            bundle.bassBoost = BassBoost(priority, sessionId)
+        }.onFailure {
+            Log.w(TAG, "BassBoost no disponible en sesión $sessionId: ${it.message}")
+        }
+
+        // 4) Hardware Virtualizer (Surround)
+        runCatching {
+            bundle.virtualizer = Virtualizer(priority, sessionId)
+        }.onFailure {
+            Log.w(TAG, "Virtualizer no disponible en sesión $sessionId: ${it.message}")
+        }
+
+        // 5) Hardware LoudnessEnhancer (real audible output boost in millibels!)
+        runCatching {
+            bundle.loudness = LoudnessEnhancer(sessionId)
+        }.onFailure {
+            Log.w(TAG, "LoudnessEnhancer no disponible en sesión $sessionId: ${it.message}")
+        }
+
+        val hasAny = bundle.dynamics != null || bundle.equalizer != null ||
+            bundle.bassBoost != null || bundle.virtualizer != null || bundle.loudness != null
+        if (hasAny) {
             sessions[sessionId] = bundle
             if (sessionId == 0) globalAttached = true
             applyToEffects(bundle, state, 0f, 0f, 0f)
@@ -105,6 +182,20 @@ class SystemDspEngine(private val context: Context) {
     fun detachSession(sessionId: Int) {
         if (sessionId == 0) return
         sessions.remove(sessionId)?.release()
+        if (sessionId == localPlayerSessionId) localPlayerSessionId = -1
+        publishStatus()
+    }
+
+    fun reattachAll() {
+        val ids = sessions.keys.toList()
+        sessions.values.forEach { it.release() }
+        sessions.clear()
+        globalAttached = false
+        attachSession(0, currentState, isLocalPlayer = false)
+        ids.filter { it > 0 }.forEach { id ->
+            attachSession(id, currentState, isLocalPlayer = (id == localPlayerSessionId))
+        }
+        ensureVisualizer()
         publishStatus()
     }
 
@@ -116,7 +207,7 @@ class SystemDspEngine(private val context: Context) {
     ) {
         currentState = state
         if (sessions.isEmpty()) {
-            attachSession(0, state)
+            attachSession(0, state, isLocalPlayer = false)
         } else {
             sessions.values.forEach {
                 applyToEffects(it, state, tremorLfoFactor, wooferPulseFactor, orbitLfoFactor)
@@ -134,182 +225,247 @@ class SystemDspEngine(private val context: Context) {
         orbitLfoFactor: Float
     ) {
         val active = !state.bypassed
+        val pre = state.computePreEq32Bands()
+        val post = state.computePostEq32Bands(tremorLfoFactor, wooferPulseFactor)
+        val combined32 = FloatArray(32) { i -> (pre[i] + post[i]).coerceIn(-18f, 18f) }
 
+        val masterDb = if (state.masterVol <= 0.001f) {
+            -24f
+        } else {
+            (20.0 * ln((state.masterVol / 0.82f).toDouble()) / ln(10.0)).toFloat()
+        }
+        val compMakeup = if (state.masterComp.enabled) {
+            state.masterComp.makeupGainDb * (state.masterComp.mix / 100f)
+        } else 0f
+
+        // 1) DynamicsProcessing (per-band safe updates + min 20 Hz cutoff for HAL compatibility!)
         bundle.dynamics?.let { dp ->
             runCatching {
                 dp.enabled = active
-
-                // Convert masterVol (0..1.25, default 0.82) relative to 0.82 neutral into dB
-                val masterDb = if (state.masterVol <= 0.001f) {
-                    -24f
-                } else {
-                    (20.0 * ln((state.masterVol / 0.82f).toDouble()) / ln(10.0)).toFloat()
-                }
-                val compMakeup = if (state.masterComp.enabled) {
-                    state.masterComp.makeupGainDb * (state.masterComp.mix / 100f)
-                } else 0f
-                val inputGain = (masterDb + compMakeup * 0.45f).coerceIn(-24f, 12f)
+                val inputGain = (masterDb + compMakeup * 0.4f).coerceIn(-24f, 12f)
                 dp.setInputGainAllChannelsTo(if (active) inputGain else 0f)
 
-                val pre = state.computePreEq32Bands()
-                val post = state.computePostEq32Bands(tremorLfoFactor, wooferPulseFactor)
+                val preCount = bundle.dpPreBands
+                val postCount = bundle.dpPostBands
 
-                if (bundle.hasPostEq) {
-                    val preEq = DynamicsProcessing.Eq(true, active && state.eq32Enabled, 32)
-                    val postEq = DynamicsProcessing.Eq(true, active, 32)
+                if (postCount == 32 && preCount == 32) {
+                    val prevPre = bundle.lastPreEq
+                    val prevFreqs = bundle.lastPreFreqs
+                    val prevPost = bundle.lastPostEq
+                    val appliedPre = FloatArray(32)
+                    val appliedFreqs = FloatArray(32)
+                    var lastCutoff = 19f
                     for (i in 0 until 32) {
-                        val bandEnabled = active && state.eq32Bands.getOrElse(i) { DEFAULT_EQ_32_BANDS[i] }.enabled
-                        preEq.setBand(i, DynamicsProcessing.EqBand(bandEnabled, EQ32_ISO_FREQS[i], if (bandEnabled) pre[i] else 0f))
-                        postEq.setBand(i, DynamicsProcessing.EqBand(active, EQ32_ISO_FREQS[i], if (active) post[i] else 0f))
-                    }
-                    dp.setPreEqAllChannelsTo(preEq)
-                    dp.setPostEqAllChannelsTo(postEq)
-                } else {
-                    val combinedEq = DynamicsProcessing.Eq(true, active, 32)
-                    for (i in 0 until 32) {
-                        val g = (pre[i] + post[i]).coerceIn(-18f, 18f)
-                        combinedEq.setBand(i, DynamicsProcessing.EqBand(active, EQ32_ISO_FREQS[i], if (active) g else 0f))
-                    }
-                    dp.setPreEqAllChannelsTo(combinedEq)
-                }
+                        val bandMeta = state.eq32Bands.getOrElse(i) { DEFAULT_EQ_32_BANDS[i] }
+                        val maxAllowed = (20000f - (31 - i) * 1f).coerceAtLeast(20f)
+                        val minAllowed = max(20f, lastCutoff + 1f)
+                        val preCutoff = bandMeta.freqHz.coerceIn(minAllowed, maxAllowed)
+                        lastCutoff = preCutoff
+                        appliedFreqs[i] = preCutoff
 
-                // 4-band MBC: band 0 integrates Bass subCompressorDb, band 2 integrates Vocal dynamics
-                val masterWet = state.masterComp.mix.coerceIn(0f, 100f) / 100f
-                val vocalCompThresh = state.vocalValue("compThresholdDb")
-                val vocalCompRatio = state.vocalValue("compRatio")
-                val vocalCompAttack = state.vocalValue("compAttackMs")
-                val vocalCompRelease = state.vocalValue("compReleaseMs")
-                val vocalCompActive = vocalCompRatio > 1.05f || vocalCompThresh < -0.5f
-                val subCompActive = state.bass.subCompressorDb > 0.5f
-                val mbcAnyActive = active && (state.masterComp.enabled || subCompActive || vocalCompActive)
+                        val postCutoff = max(20f, EQ32_ISO_FREQS[i]).coerceAtMost(20000f)
+                        val preEnabled = active && state.eq32Enabled && bandMeta.enabled
+                        val preGain = if (preEnabled) pre[i].coerceIn(-15f, 15f) else 0f
+                        appliedPre[i] = preGain
 
-                val mbc = DynamicsProcessing.Mbc(true, mbcAnyActive, 4)
-                val cutoffs = floatArrayOf(state.bass.crossoverHz.coerceIn(60f, 220f), 420f, 3800f, 20000f)
-                for (b in 0 until 4) {
-                    val bandEnabled: Boolean
-                    val thresh: Float
-                    val ratio: Float
-                    val atk: Float
-                    val rel: Float
-                    val knee: Float
-                    val postGain: Float
-
-                    when {
-                        b == 0 && subCompActive && !state.masterComp.enabled -> {
-                            bandEnabled = active
-                            thresh = (-state.bass.subCompressorDb * 1.6f).coerceIn(-36f, -2f)
-                            ratio = (2f + state.bass.subCompressorDb / 4f).coerceIn(1.5f, 8f)
-                            atk = 8f
-                            rel = 110f
-                            knee = 8f
-                            postGain = (state.bass.subCompressorDb * 0.2f).coerceIn(0f, 4f)
+                        val preChanged = prevPre == null ||
+                            prevFreqs == null ||
+                            abs(prevPre[i] - preGain) > 0.08f ||
+                            abs(prevFreqs[i] - preCutoff) > 0.5f
+                        if (preChanged) {
+                            dp.setPreEqBandAllChannelsTo(
+                                i,
+                                DynamicsProcessing.EqBand(preEnabled, preCutoff, preGain)
+                            )
                         }
-                        b == 2 && vocalCompActive && !state.masterComp.enabled -> {
-                            bandEnabled = active
-                            thresh = vocalCompThresh.coerceIn(-42f, 0f)
-                            ratio = vocalCompRatio.coerceIn(1f, 12f)
-                            atk = vocalCompAttack.coerceIn(1f, 80f)
-                            rel = vocalCompRelease.coerceIn(30f, 500f)
-                            knee = 6f
-                            postGain = 0f
-                        }
-                        state.masterComp.enabled -> {
-                            bandEnabled = active
-                            thresh = state.masterComp.thresholdDb.coerceIn(-48f, 0f)
-                            val baseRatio = state.masterComp.ratio.coerceIn(1f, 20f)
-                            ratio = (1f + (baseRatio - 1f) * masterWet).coerceIn(1f, 20f)
-                            if (b == 2 && state.bass.antiDucking && ratio > 4f) {
-                                // Keep vocal mid dynamic and natural under heavy compression
-                                atk = max(12f, state.masterComp.attackMs)
-                            } else {
-                                atk = state.masterComp.attackMs.coerceIn(0.5f, 200f)
-                            }
-                            rel = state.masterComp.releaseMs.coerceIn(10f, 1000f)
-                            knee = state.masterComp.kneeDb.coerceIn(0f, 40f)
-                            postGain = (compMakeup * 0.55f).coerceIn(-6f, 12f)
-                        }
-                        else -> {
-                            bandEnabled = false
-                            thresh = 0f
-                            ratio = 1f
-                            atk = 10f
-                            rel = 100f
-                            knee = 0f
-                            postGain = 0f
+                        val postGain = if (active) post[i].coerceIn(-18f, 18f) else 0f
+                        if (prevPost == null || abs(prevPost[i] - postGain) > 0.08f) {
+                            dp.setPostEqBandAllChannelsTo(
+                                i,
+                                DynamicsProcessing.EqBand(active, postCutoff, postGain)
+                            )
                         }
                     }
-
-                    mbc.setBand(
-                        b,
-                        DynamicsProcessing.MbcBand(
-                            bandEnabled, cutoffs[b], atk, rel, ratio, thresh, knee,
-                            -90f, 1f, 0f, postGain
+                    bundle.lastPreEq = appliedPre
+                    bundle.lastPreFreqs = appliedFreqs
+                    bundle.lastPostEq = post.copyOf()
+                } else if (preCount > 0) {
+                    for (i in 0 until preCount) {
+                        val srcIdx = if (preCount == 32) i else (i * 2).coerceIn(0, 31)
+                        val cutoff = max(20f, EQ32_ISO_FREQS[srcIdx]).coerceAtMost(20000f)
+                        val g = if (active) combined32[srcIdx].coerceIn(-18f, 18f) else 0f
+                        dp.setPreEqBandAllChannelsTo(
+                            i,
+                            DynamicsProcessing.EqBand(active, cutoff, g)
                         )
-                    )
+                    }
                 }
-                dp.setMbcAllChannelsTo(mbc)
+
+                // Multi-band Compressor (4 or 2 bands)
+                val mbcBands = runCatching { dp.config.mbc.bandCount }.getOrDefault(0)
+                if (mbcBands > 0) {
+                    val masterWet = state.masterComp.mix.coerceIn(0f, 100f) / 100f
+                    val vocalCompThresh = state.vocalValue("compThresholdDb")
+                    val vocalCompRatio = state.vocalValue("compRatio")
+                    val vocalCompAttack = state.vocalValue("compAttackMs")
+                    val vocalCompRelease = state.vocalValue("compReleaseMs")
+                    val vocalCompActive = vocalCompRatio > 1.05f || vocalCompThresh < -0.5f
+                    val subCompActive = state.bass.subCompressorDb > 0.5f
+                    val cutoffs = if (mbcBands == 4) {
+                        floatArrayOf(state.bass.crossoverHz.coerceIn(60f, 220f), 420f, 3800f, 20000f)
+                    } else {
+                        floatArrayOf(state.bass.crossoverHz.coerceIn(60f, 250f), 20000f)
+                    }
+
+                    for (b in 0 until mbcBands) {
+                        val bandEnabled: Boolean
+                        val thresh: Float
+                        val ratio: Float
+                        val atk: Float
+                        val rel: Float
+                        val knee: Float
+                        val postGain: Float
+                        when {
+                            b == 0 && subCompActive && !state.masterComp.enabled -> {
+                                bandEnabled = active
+                                thresh = (-state.bass.subCompressorDb * 1.6f).coerceIn(-36f, -2f)
+                                ratio = (2f + state.bass.subCompressorDb / 4f).coerceIn(1.5f, 8f)
+                                atk = 8f; rel = 110f; knee = 8f
+                                postGain = (state.bass.subCompressorDb * 0.2f).coerceIn(0f, 4f)
+                            }
+                            b == 2 && mbcBands == 4 && vocalCompActive && !state.masterComp.enabled -> {
+                                bandEnabled = active
+                                thresh = vocalCompThresh.coerceIn(-42f, 0f)
+                                ratio = vocalCompRatio.coerceIn(1f, 12f)
+                                atk = vocalCompAttack.coerceIn(1f, 80f)
+                                rel = vocalCompRelease.coerceIn(30f, 500f)
+                                knee = 6f; postGain = 0f
+                            }
+                            state.masterComp.enabled -> {
+                                bandEnabled = active
+                                thresh = state.masterComp.thresholdDb.coerceIn(-48f, 0f)
+                                val baseRatio = state.masterComp.ratio.coerceIn(1f, 20f)
+                                ratio = (1f + (baseRatio - 1f) * masterWet).coerceIn(1f, 20f)
+                                atk = if (b == 2 && state.bass.antiDucking && ratio > 4f) {
+                                    max(12f, state.masterComp.attackMs)
+                                } else {
+                                    state.masterComp.attackMs.coerceIn(0.5f, 200f)
+                                }
+                                rel = state.masterComp.releaseMs.coerceIn(10f, 1000f)
+                                knee = state.masterComp.kneeDb.coerceIn(0f, 40f)
+                                postGain = (compMakeup * 0.55f).coerceIn(-6f, 12f)
+                            }
+                            else -> {
+                                bandEnabled = false
+                                thresh = 0f; ratio = 1f; atk = 10f; rel = 100f; knee = 0f; postGain = 0f
+                            }
+                        }
+                        dp.setMbcBandAllChannelsTo(
+                            b,
+                            DynamicsProcessing.MbcBand(
+                                bandEnabled, cutoffs[b], atk, rel, ratio, thresh, knee,
+                                -90f, 1f, 0f, postGain
+                            )
+                        )
+                    }
+                }
 
                 // Always-on safety anti-clip limiter
-                val limiter = DynamicsProcessing.Limiter(
-                    true,
-                    active,
-                    0,
-                    2f,
-                    65f,
-                    12f,
-                    -0.8f,
-                    0f
+                dp.setLimiterAllChannelsTo(
+                    DynamicsProcessing.Limiter(true, active, 0, 2f, 65f, 12f, -0.8f, 0f)
                 )
-                dp.setLimiterAllChannelsTo(limiter)
+                bundle.lastDpError = null
             }.onFailure {
-                Log.w(TAG, "Error aplicando DynamicsProcessing en sesión ${bundle.sessionId}: ${it.message}")
+                bundle.lastDpError = it.message ?: it.javaClass.simpleName
+                Log.w(TAG, "Error aplicando DP en sesión ${bundle.sessionId}: ${it.message}")
             }
         }
 
-        // Hardware BassBoost driven by woofer + bassBus + cabinet air pressure
+        // 2) Hardware Equalizer fallback (used automatically if DP is null OR as companion boost on basic OEM HALs)
+        bundle.equalizer?.let { eq ->
+            runCatching {
+                val useHardwareEq = active && (bundle.dynamics == null || forceHwEq)
+                eq.enabled = useHardwareEq
+                if (useHardwareEq) {
+                    val range = eq.bandLevelRange
+                    val minMb = range[0].toInt()
+                    val maxMb = range[1].toInt()
+                    val numBands = eq.numberOfBands.toInt()
+                    for (b in 0 until numBands) {
+                        val centerHz = eq.getCenterFreq(b.toShort()) / 1000f
+                        // Find closest ISO band in combined32
+                        var bestIdx = 0
+                        var bestDist = Float.MAX_VALUE
+                        for (k in 0 until 32) {
+                            val d = abs(ln((EQ32_ISO_FREQS[k] / centerHz.coerceAtLeast(16f)).toDouble())).toFloat()
+                            if (d < bestDist) {
+                                bestDist = d
+                                bestIdx = k
+                            }
+                        }
+                        val targetMb = (combined32[bestIdx] * 100f).roundToInt().coerceIn(minMb, maxMb)
+                        eq.setBandLevel(b.toShort(), targetMb.toShort())
+                    }
+                }
+            }
+        }
+
+        // 3) Hardware BassBoost driven by woofer + bassBus + cabinet air pressure + tremor LFO
         bundle.bassBoost?.let { bb ->
             runCatching {
                 val bassEnergy = (
-                    (if (state.woofer.active) max(0f, state.woofer.gainDb) * 40f else 0f) +
-                        max(0f, state.bass.subLowDb) * 35f +
-                        max(0f, state.bass.lowPunchDb) * 20f +
-                        (if (state.cabinet.enabled) state.cabinet.airPressure * 300f else 0f) +
-                        (if (state.tremor.enabled) state.tremor.depth * 250f * (0.6f + 0.4f * tremorLfoFactor) else 0f)
+                    (if (state.woofer.active) max(0f, state.woofer.gainDb) * 52f else 0f) +
+                        max(0f, state.bass.subLowDb) * 42f +
+                        max(0f, state.bass.lowPunchDb) * 28f +
+                        (if (state.bass.wooferDrive > 0.01f) state.bass.wooferDrive * 220f else 0f) +
+                        (if (state.cabinet.enabled) state.cabinet.airPressure * 340f else 0f) +
+                        (if (state.tremor.enabled) state.tremor.depth * 300f * (0.55f + 0.45f * tremorLfoFactor) else 0f)
                     ).toInt().coerceIn(0, 1000)
-                bb.enabled = active && bassEnergy > 10
+                bb.enabled = active && bassEnergy > 5
                 if (bb.strengthSupported) bb.setStrength(bassEnergy.toShort())
             }
         }
 
-        // Hardware Virtualizer driven by Surround width, Haas delay, Reverb mix & Orbit LFO
+        // 4) Hardware Virtualizer (Surround width, Haas delay, Reverb mix & Orbit LFO)
         bundle.virtualizer?.let { vz ->
             runCatching {
-                val widthExtra = max(0f, state.surround.width - 100f) * 6f
-                val haasFactor = (state.surround.haasDelayMs / 35f) * 320f
-                val revFactor = state.surround.reverbMix * 350f
-                val orbitBoost = if (state.surround.orbitEnabled) (orbitLfoFactor * 140f) else 0f
+                val widthExtra = max(0f, state.surround.width - 100f) * 8f
+                val haasFactor = (state.surround.haasDelayMs / 35f) * 420f
+                val revFactor = state.surround.reverbMix * 420f
+                val orbitBoost = if (state.surround.orbitEnabled) (orbitLfoFactor * 220f) else 0f
                 val strength = (widthExtra + haasFactor + revFactor + orbitBoost).toInt().coerceIn(0, 1000)
-                vz.enabled = active && strength > 10
+                vz.enabled = active && strength > 5
                 if (vz.strengthSupported) vz.setStrength(strength.toShort())
+            }
+        }
+
+        // 5) LoudnessEnhancer (real hardware gain boost in millibels — makes Loud/Makeup unmistakably audible!)
+        bundle.loudness?.let { le ->
+            runCatching {
+                val wooferBoostDb = if (state.woofer.active) max(0f, state.woofer.gainDb) * 0.25f else 0f
+                val boostDb = (max(0f, masterDb) + max(0f, compMakeup * 0.4f) + max(0f, state.bass.makeupBoostDb * 0.5f) + wooferBoostDb)
+                    .coerceIn(0f, 12f)
+                val targetMb = (boostDb * 100f).roundToInt()
+                le.enabled = active && targetMb > 15
+                le.setTargetGain(if (active) targetMb else 0)
             }
         }
     }
 
     fun ensureVisualizer() {
-        val granted = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.RECORD_AUDIO
-        ) == PackageManager.PERMISSION_GRANTED
+        val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         if (!granted) {
             releaseVisualizer()
             return
         }
-        if (visualizer != null) return
-
+        // Prefer local player session if active; else session 0
+        val vzSession = if (localPlayerSessionId > 0) localPlayerSessionId else 0
+        if (visualizer != null && visualizerSessionId == vzSession) return
+        if (visualizer != null) releaseVisualizer()
         runCatching {
             val sizeRange = Visualizer.getCaptureSizeRange()
             val captureSize = sizeRange.getOrElse(1) { 512 }.coerceAtMost(512)
-            visualizer = Visualizer(0).apply {
+            visualizer = Visualizer(vzSession).apply {
                 this.captureSize = captureSize
                 setDataCaptureListener(
                     object : Visualizer.OnDataCaptureListener {
@@ -338,37 +494,57 @@ class SystemDspEngine(private val context: Context) {
                 )
                 enabled = true
             }
+            visualizerSessionId = vzSession
         }.onFailure {
-            Log.w(TAG, "Visualizer no disponible: ${it.message}")
+            Log.w(TAG, "Visualizer no disponible en sesión $vzSession: ${it.message}")
             releaseVisualizer()
         }
     }
 
-    private fun releaseVisualizer() {
+    fun releaseVisualizer() {
         runCatching { visualizer?.enabled = false }
         runCatching { visualizer?.release() }
         visualizer = null
+        visualizerSessionId = -1
     }
 
     private fun publishStatus() {
-        val appSessions = sessions.keys.count { it != 0 }
-        val dualEq = sessions.values.any { it.hasPostEq }
-        val activeAny = sessions.isNotEmpty()
+        val primary = sessions[localPlayerSessionId] ?: sessions[0] ?: sessions.values.firstOrNull()
+        val appSessions = sessions.keys.count { it > 0 && it != localPlayerSessionId }
+        val dumpGranted = context.checkCallingOrSelfPermission("android.permission.DUMP") == PackageManager.PERMISSION_GRANTED
+        val dpLabel = when {
+            primary?.dynamics != null && primary.dpPostBands == 32 -> "Dual 32 EQ + MBC + Limiter"
+            primary?.dynamics != null -> "${primary.dpPreBands} EQ + MBC + Limiter"
+            primary?.equalizer != null -> "HW Equalizer (${primary.equalizer?.numberOfBands} bandas)"
+            else -> "No disponible"
+        }
         val msg = when {
             currentState.bypassed -> "Bypass activo (audio original)"
-            globalAttached && appSessions > 0 -> "Global + $appSessions app(s)${if (dualEq) " · Dual 32 EQ" else ""}"
-            globalAttached -> "Sistema global (sesión 0)${if (dualEq) " · Dual 32 EQ" else ""}"
-            appSessions > 0 -> "$appSessions app(s) activas"
-            else -> "Esperando sesión de audio"
+            localPlayerSessionId > 0 -> "Reproductor local #$localPlayerSessionId · $dpLabel"
+            globalAttached && appSessions > 0 -> "Global + $appSessions app(s) · $dpLabel"
+            globalAttached -> "Sesión 0 (global) · $dpLabel"
+            appSessions > 0 -> "$appSessions app(s) · $dpLabel"
+            else -> "Sin sesión de audio activa"
         }
         DspRepository.updateStatus {
             it.copy(
                 serviceRunning = true,
-                dspActive = !currentState.bypassed && activeAny,
+                dspActive = !currentState.bypassed && primary != null,
                 globalAttached = globalAttached,
                 activeSessions = appSessions,
-                dualEqActive = dualEq,
+                localSessionId = localPlayerSessionId,
+                dualEqActive = primary?.dpPostBands == 32,
                 visualizerActive = visualizer != null,
+                dynamicsActive = primary?.dynamics != null,
+                equalizerActive = primary?.equalizer != null,
+                bassBoostActive = primary?.bassBoost != null,
+                virtualizerActive = primary?.virtualizer != null,
+                loudnessActive = primary?.loudness != null,
+                dumpPermissionGranted = dumpGranted,
+                forceHwEq = forceHwEq,
+                visualizerSessionId = visualizerSessionId,
+                engineSummary = dpLabel,
+                lastError = primary?.lastDpError,
                 statusMessage = msg
             )
         }
@@ -379,12 +555,14 @@ class SystemDspEngine(private val context: Context) {
         sessions.values.forEach { it.release() }
         sessions.clear()
         globalAttached = false
+        localPlayerSessionId = -1
         DspRepository.updateStatus {
             it.copy(
                 serviceRunning = false,
                 dspActive = false,
                 globalAttached = false,
                 activeSessions = 0,
+                localSessionId = -1,
                 dualEqActive = false,
                 visualizerActive = false,
                 statusMessage = "Motor detenido"

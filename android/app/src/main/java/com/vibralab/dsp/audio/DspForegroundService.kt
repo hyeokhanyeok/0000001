@@ -10,9 +10,13 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.media.AudioManager
+import android.media.AudioPlaybackConfiguration
 import android.media.audiofx.AudioEffect
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.vibralab.dsp.MainActivity
@@ -33,8 +37,18 @@ class DspForegroundService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var engine: SystemDspEngine
+    private var audioManager: AudioManager? = null
     private var receiverRegistered = false
+    private var playbackCallbackRegistered = false
     private var lfoJob: Job? = null
+
+    private val playbackCallback = object : AudioManager.AudioPlaybackCallback() {
+        override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
+            // Re-apply effects whenever another app starts/changes audio playback!
+            engine.applyState(DspRepository.state.value)
+            updateNotification()
+        }
+    }
 
     private val sessionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -43,7 +57,7 @@ class DspForegroundService : Service() {
             if (sessionId <= 0) return
             when (intent.action) {
                 AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION -> {
-                    engine.attachSession(sessionId, DspRepository.state.value)
+                    engine.attachSession(sessionId, DspRepository.state.value, isLocalPlayer = false)
                     updateNotification()
                 }
                 AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION -> {
@@ -58,11 +72,28 @@ class DspForegroundService : Service() {
         super.onCreate()
         DspRepository.init(this)
         engine = SystemDspEngine(this)
+        audioManager = getSystemService(AudioManager::class.java)
+
         createNotificationChannel()
         startForegroundCompat(buildNotification(DspRepository.state.value))
 
         engine.attachGlobalSession(DspRepository.state.value)
         registerSessionReceiver()
+        registerPlaybackCallback()
+
+        val hwEqPref = getSharedPreferences("vibralab_engine_prefs", Context.MODE_PRIVATE)
+            .getBoolean("force_hw_eq", false)
+        engine.setForceHwEq(hwEqPref)
+
+        NativeAudioPlayer.setSessionListener { sid ->
+            if (sid > 0) {
+                engine.attachLocalPlayerSession(sid, DspRepository.state.value)
+            } else {
+                engine.detachLocalPlayerSession()
+            }
+            engine.ensureVisualizer()
+            updateNotification()
+        }
 
         scope.launch {
             DspRepository.state.collectLatest { st ->
@@ -116,7 +147,22 @@ class DspForegroundService : Service() {
         when (intent?.action) {
             ACTION_TOGGLE_DSP -> DspRepository.updateState { it.copy(bypassed = !it.bypassed) }
             ACTION_RESET_ZERO -> DspRepository.resetToZero()
-            ACTION_REFRESH_VISUALIZER -> engine.ensureVisualizer()
+            ACTION_REFRESH_VISUALIZER -> {
+                engine.releaseVisualizer()
+                engine.ensureVisualizer()
+            }
+            ACTION_REATTACH_ALL -> engine.reattachAll()
+            ACTION_TOGGLE_HW_EQ -> {
+                val prefs = getSharedPreferences("vibralab_engine_prefs", Context.MODE_PRIVATE)
+                val next = !prefs.getBoolean("force_hw_eq", false)
+                prefs.edit().putBoolean("force_hw_eq", next).apply()
+                engine.setForceHwEq(next)
+            }
+            ACTION_ATTACH_LOCAL_SESSION -> {
+                val sid = NativeAudioPlayer.ui.value.audioSessionId
+                if (sid > 0) engine.attachLocalPlayerSession(sid, DspRepository.state.value)
+                engine.ensureVisualizer()
+            }
             ACTION_STOP_SERVICE -> {
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
@@ -128,6 +174,7 @@ class DspForegroundService : Service() {
 
     override fun onDestroy() {
         lfoJob?.cancel()
+        unregisterPlaybackCallback()
         unregisterSessionReceiver()
         engine.release()
         scope.cancel()
@@ -135,6 +182,20 @@ class DspForegroundService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun registerPlaybackCallback() {
+        if (playbackCallbackRegistered) return
+        runCatching {
+            audioManager?.registerAudioPlaybackCallback(playbackCallback, Handler(Looper.getMainLooper()))
+            playbackCallbackRegistered = true
+        }
+    }
+
+    private fun unregisterPlaybackCallback() {
+        if (!playbackCallbackRegistered) return
+        runCatching { audioManager?.unregisterAudioPlaybackCallback(playbackCallback) }
+        playbackCallbackRegistered = false
+    }
 
     private fun registerSessionReceiver() {
         if (receiverRegistered) return
@@ -192,7 +253,7 @@ class DspForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val subtitle = if (!state.bypassed) {
-            "${state.countActiveModules()} módulos activos · ${DspRepository.status.value.statusMessage}"
+            "${state.countActiveModules()} módulos · ${DspRepository.status.value.statusMessage}"
         } else {
             "Bypass activo — toca para reactivar"
         }
@@ -215,6 +276,9 @@ class DspForegroundService : Service() {
         const val ACTION_TOGGLE_DSP = "com.vibralab.dsp.TOGGLE_DSP"
         const val ACTION_RESET_ZERO = "com.vibralab.dsp.RESET_ZERO"
         const val ACTION_REFRESH_VISUALIZER = "com.vibralab.dsp.REFRESH_VISUALIZER"
+        const val ACTION_REATTACH_ALL = "com.vibralab.dsp.REATTACH_ALL"
+        const val ACTION_TOGGLE_HW_EQ = "com.vibralab.dsp.TOGGLE_HW_EQ"
+        const val ACTION_ATTACH_LOCAL_SESSION = "com.vibralab.dsp.ATTACH_LOCAL_SESSION"
         const val ACTION_STOP_SERVICE = "com.vibralab.dsp.STOP_SERVICE"
 
         fun start(context: Context, action: String? = null) {

@@ -171,3 +171,34 @@ fun formatSignedDb(db: Float): String {
 fun formatHz(hz: Float): String {
     return if (hz >= 1000f) String.format("%.2f kHz", hz / 1000f) else String.format("%.0f Hz", hz)
 }
+
+private val NOTE_NAMES = arrayOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+
+fun freqToNoteLabel(hz: Float): String {
+    val safeHz = hz.coerceAtLeast(16f)
+    val midi = kotlin.math.round(69.0 + 12.0 * kotlin.math.log2(safeHz / 440.0)).toInt()
+    val name = NOTE_NAMES[((midi % 12) + 12) % 12]
+    val octave = midi / 12 - 1
+    return "$name$octave"
+}
+
+data class RattleZoneInfo(val label: String, val intensity: Float)
+
+fun calculateWindowRattleZone(hz: Float): RattleZoneInfo = when {
+    hz <= 25f -> RattleZoneInfo("Ventanales / Cristal grande", 0.92f)
+    hz <= 38f -> RattleZoneInfo("Ventanas corredizas / Pisos madera", 0.85f)
+    hz <= 55f -> RattleZoneInfo("Pisos concreto / Puertas / Auto", 0.78f)
+    hz <= 90f -> RattleZoneInfo("Pecho / Diafragma / Muebles", 0.70f)
+    else -> RattleZoneInfo("Punch medio-grave", 0.55f)
+}
+
+fun logFreqToNorm(hz: Float, minHz: Float, maxHz: Float): Float {
+    val safe = hz.coerceIn(minHz, maxHz).toDouble()
+    return ((kotlin.math.ln(safe / minHz) / kotlin.math.ln((maxHz / minHz).toDouble())).toFloat()).coerceIn(0f, 1f)
+}
+
+fun normToLogFreq(norm: Float, minHz: Float, maxHz: Float): Float {
+    val n = norm.coerceIn(0f, 1f).toDouble()
+    return (minHz * Math.pow((maxHz / minHz).toDouble(), n)).toFloat().coerceIn(minHz, maxHz)
+}
+
