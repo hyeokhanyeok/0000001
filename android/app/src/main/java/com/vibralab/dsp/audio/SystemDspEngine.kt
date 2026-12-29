@@ -121,7 +121,7 @@ class SystemDspEngine(private val context: Context) {
         }
 
         val bundle = SessionEffects(sessionId)
-        // Safe non-destructive priorities (never Int.MAX_VALUE / 2 which breaks other EQs & ROM HALs)
+        // Safe non-destructive priorities so other EQs & studio apps can coexist cleanly
         val priority = when {
             isLocalPlayer -> 100
             coexistMode -> 0
@@ -462,12 +462,12 @@ class SystemDspEngine(private val context: Context) {
             runCatching {
                 if (!bb.hasControl()) return@runCatching
                 val bassEnergy = (
-                    (if (state.woofer.active) max(0f, state.woofer.gainDb) * 52f else 0f) +
-                        max(0f, state.bass.subLowDb) * 42f +
-                        max(0f, state.bass.lowPunchDb) * 28f +
-                        (if (state.bass.wooferDrive > 0.01f) state.bass.wooferDrive * 220f else 0f) +
-                        (if (state.cabinet.enabled) state.cabinet.airPressure * 340f else 0f) +
-                        (if (state.tremor.enabled) state.tremor.depth * 300f * (0.55f + 0.45f * tremorLfoFactor) else 0f)
+                    (if (state.woofer.active) max(0f, state.woofer.gainDb) * 62f else 0f) +
+                        max(0f, state.bass.subLowDb) * 48f +
+                        max(0f, state.bass.lowPunchDb) * 34f +
+                        (if (state.bass.wooferDrive > 0.01f) state.bass.wooferDrive * 260f else 0f) +
+                        (if (state.cabinet.enabled) state.cabinet.airPressure * 380f else 0f) +
+                        (if (state.tremor.enabled) state.tremor.depth * 340f * (0.55f + 0.45f * tremorLfoFactor) else 0f)
                     ).toInt().coerceIn(0, 1000)
                 bb.enabled = active && bassEnergy > 5
                 if (bb.strengthSupported) bb.setStrength(bassEnergy.toShort())
@@ -478,10 +478,10 @@ class SystemDspEngine(private val context: Context) {
         bundle.virtualizer?.let { vz ->
             runCatching {
                 if (!vz.hasControl()) return@runCatching
-                val widthExtra = max(0f, state.surround.width - 100f) * 8f
-                val haasFactor = (state.surround.haasDelayMs / 35f) * 420f
-                val revFactor = state.surround.reverbMix * 420f
-                val orbitBoost = if (state.surround.orbitEnabled) (orbitLfoFactor * 220f) else 0f
+                val widthExtra = max(0f, state.surround.width - 100f) * 9f
+                val haasFactor = (state.surround.haasDelayMs / 35f) * 480f
+                val revFactor = state.surround.reverbMix * 460f
+                val orbitBoost = if (state.surround.orbitEnabled) (orbitLfoFactor * 240f) else 0f
                 val strength = (widthExtra + haasFactor + revFactor + orbitBoost).toInt().coerceIn(0, 1000)
                 vz.enabled = active && strength > 5
                 if (vz.strengthSupported) vz.setStrength(strength.toShort())
@@ -492,8 +492,8 @@ class SystemDspEngine(private val context: Context) {
         bundle.loudness?.let { le ->
             runCatching {
                 if (!le.hasControl()) return@runCatching
-                val wooferBoostDb = if (state.woofer.active) max(0f, state.woofer.gainDb) * 0.25f else 0f
-                val boostDb = (max(0f, masterDb) + max(0f, compMakeup * 0.4f) + max(0f, state.bass.makeupBoostDb * 0.5f) + wooferBoostDb)
+                val wooferBoostDb = if (state.woofer.active) max(0f, state.woofer.gainDb) * 0.35f else 0f
+                val boostDb = (max(0f, masterDb) + max(0f, compMakeup * 0.45f) + max(0f, state.bass.makeupBoostDb * 0.6f) + wooferBoostDb)
                     .coerceIn(0f, 12f)
                 val targetMb = (boostDb * 100f).roundToInt()
                 le.enabled = active && targetMb > 15
@@ -564,39 +564,45 @@ class SystemDspEngine(private val context: Context) {
         val primary = sessions[localPlayerSessionId] ?: sessions[0] ?: sessions.values.firstOrNull()
         val appSessions = sessions.keys.count { it > 0 && it != localPlayerSessionId }
         val dumpGranted = context.checkCallingOrSelfPermission("android.permission.DUMP") == PackageManager.PERMISSION_GRANTED
-        val dpLabel = when {
+        val dpLabelBase = when {
             primary?.dynamics != null && primary.dpPostBands == 32 -> "Dual 32 EQ + MBC + Limiter"
             primary?.dynamics != null -> "${primary.dpPreBands} EQ + MBC + Limiter"
             primary?.equalizer != null -> "HW Equalizer (${primary.equalizer?.numberOfBands} bandas)"
             else -> "No disponible"
         }
-        val yielded = primary != null && (
+        val pcmActive = NativeAudioPlayer.isSoftwarePcmActive()
+        val dpLabel = when {
+            pcmActive -> "Motor PCM real + $dpLabelBase"
+            else -> dpLabelBase
+        }
+        val yielded = !pcmActive && primary != null && (
             (runCatching { primary.dynamics?.hasControl() }.getOrNull() == false) ||
                 (primary.dynamics == null && runCatching { primary.equalizer?.hasControl() }.getOrNull() == false)
             )
         val msg = when {
             currentState.bypassed -> "Bypass activo (audio original)"
-            yielded -> "Compartiendo sesión con otro EQ/estudio · $dpLabel"
-            localPlayerSessionId > 0 -> "Reproductor local #$localPlayerSessionId · $dpLabel"
-            globalAttached && appSessions > 0 -> "Global + $appSessions app(s) · $dpLabel"
-            globalAttached -> "Sesión 0 (global) · $dpLabel"
-            appSessions > 0 -> "$appSessions app(s) · $dpLabel"
+            pcmActive -> "Motor PCM real activo · todos los efectos al 100%"
+            yielded -> "Compartiendo sesión con otro EQ/estudio · $dpLabelBase"
+            localPlayerSessionId > 0 -> "Reproductor local #$localPlayerSessionId · $dpLabelBase"
+            globalAttached && appSessions > 0 -> "Global + $appSessions app(s) · $dpLabelBase"
+            globalAttached -> "Sesión 0 (global) · $dpLabelBase"
+            appSessions > 0 -> "$appSessions app(s) · $dpLabelBase"
             else -> "Sin sesión de audio activa"
         }
         DspRepository.updateStatus {
             it.copy(
                 serviceRunning = true,
-                dspActive = !currentState.bypassed && primary != null,
+                dspActive = !currentState.bypassed && (pcmActive || primary != null),
                 globalAttached = globalAttached,
                 activeSessions = appSessions,
                 localSessionId = localPlayerSessionId,
-                dualEqActive = primary?.dpPostBands == 32,
-                visualizerActive = visualizer != null,
-                dynamicsActive = primary?.dynamics != null,
-                equalizerActive = primary?.equalizer != null,
-                bassBoostActive = primary?.bassBoost != null,
-                virtualizerActive = primary?.virtualizer != null,
-                loudnessActive = primary?.loudness != null,
+                dualEqActive = pcmActive || primary?.dpPostBands == 32,
+                visualizerActive = pcmActive || visualizer != null,
+                dynamicsActive = pcmActive || primary?.dynamics != null,
+                equalizerActive = pcmActive || primary?.equalizer != null,
+                bassBoostActive = pcmActive || primary?.bassBoost != null,
+                virtualizerActive = pcmActive || primary?.virtualizer != null,
+                loudnessActive = pcmActive || primary?.loudness != null,
                 dumpPermissionGranted = dumpGranted,
                 forceHwEq = forceHwEq,
                 coexistMode = coexistMode,

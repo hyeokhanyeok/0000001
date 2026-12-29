@@ -29,26 +29,31 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.sin
 
 class DspForegroundService : Service() {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // Dedicated single thread for all AudioEffect Binder IPC calls (ZERO UI-thread blocking!)
+    private val dspExecutor = Executors.newSingleThreadExecutor()
+    private val applyQueued = AtomicBoolean(false)
+
     private lateinit var engine: SystemDspEngine
     private var audioManager: AudioManager? = null
     private var receiverRegistered = false
     private var playbackCallbackRegistered = false
     private var lfoJob: Job? = null
 
+    private var lastNotifyMs: Long = 0L
+    private var lastNotifyKey: String = ""
+
     private val playbackCallback = object : AudioManager.AudioPlaybackCallback() {
         override fun onPlaybackConfigChanged(configs: List<AudioPlaybackConfiguration>) {
-            // Re-apply effects whenever another app starts/changes audio playback!
-            runCatching {
-                engine.applyState(DspRepository.state.value)
-                updateNotification()
-            }
+            scheduleApply(DspRepository.state.value)
         }
     }
 
@@ -58,14 +63,19 @@ class DspForegroundService : Service() {
             if (intent.getStringExtra(AudioEffect.EXTRA_PACKAGE_NAME) == packageName) return
             val sessionId = intent.getIntExtra(AudioEffect.EXTRA_AUDIO_SESSION, AudioEffect.ERROR_BAD_VALUE)
             if (sessionId <= 0) return
-            when (intent.action) {
-                AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION -> {
-                    engine.attachSession(sessionId, DspRepository.state.value, isLocalPlayer = false)
-                    updateNotification()
-                }
-                AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION -> {
-                    engine.detachSession(sessionId)
-                    updateNotification()
+            val action = intent.action
+            dspExecutor.execute {
+                runCatching {
+                    when (action) {
+                        AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION -> {
+                            engine.attachSession(sessionId, DspRepository.state.value, isLocalPlayer = false)
+                            maybeUpdateNotification(force = true)
+                        }
+                        AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION -> {
+                            engine.detachSession(sessionId)
+                            maybeUpdateNotification(force = true)
+                        }
+                    }
                 }
             }
         }
@@ -80,29 +90,55 @@ class DspForegroundService : Service() {
         createNotificationChannel()
         startForegroundCompat(buildNotification(DspRepository.state.value))
 
-        engine.attachGlobalSession(DspRepository.state.value)
+        val enginePrefs = getSharedPreferences("vibralab_engine_prefs", Context.MODE_PRIVATE)
+        val forceHwEq = enginePrefs.getBoolean("force_hw_eq", false)
+        val coexist = enginePrefs.getBoolean("coexist_mode", false)
+
+        dspExecutor.execute {
+            runCatching {
+                engine.setCoexistMode(coexist)
+                engine.setForceHwEq(forceHwEq)
+                engine.attachGlobalSession(DspRepository.state.value)
+            }
+        }
+
         registerSessionReceiver()
         registerPlaybackCallback()
 
-        val enginePrefs = getSharedPreferences("vibralab_engine_prefs", Context.MODE_PRIVATE)
-        engine.setForceHwEq(enginePrefs.getBoolean("force_hw_eq", false))
-        engine.setCoexistMode(enginePrefs.getBoolean("coexist_mode", false))
-
-        NativeAudioPlayer.setSessionListener { sid ->
-            if (sid > 0) {
-                engine.attachLocalPlayerSession(sid, DspRepository.state.value)
-            } else {
-                engine.detachLocalPlayerSession()
+        NativeAudioPlayer.setSessionListener { sid, usesSoftwarePcm ->
+            dspExecutor.execute {
+                runCatching {
+                    if (sid > 0 && !usesSoftwarePcm) {
+                        // Only attach hardware AudioEffects when falling back to MediaPlayer;
+                        // when RealTimeDspProcessor runs in software PCM, avoid double-processing!
+                        engine.attachLocalPlayerSession(sid, DspRepository.state.value)
+                    } else {
+                        engine.detachLocalPlayerSession()
+                    }
+                    if (!usesSoftwarePcm) engine.ensureVisualizer()
+                    maybeUpdateNotification(force = true)
+                }
             }
-            engine.ensureVisualizer()
-            updateNotification()
         }
 
         scope.launch {
             DspRepository.state.collectLatest { st ->
-                engine.applyState(st)
+                scheduleApply(st)
                 updateLfoLoop(st)
-                updateNotification()
+                maybeUpdateNotification(force = false)
+            }
+        }
+    }
+
+    private fun scheduleApply(state: DspState, tremor: Float = 0f, pulse: Float = 0f, orbit: Float = 0f, toneLfo: Float = 0f) {
+        if (!applyQueued.compareAndSet(false, true)) return
+        dspExecutor.execute {
+            try {
+                // Coalesce rapid slider drags so only the latest state hits Android AudioFlinger
+                val latest = DspRepository.state.value
+                runCatching { engine.applyState(latest, tremor, pulse, orbit, toneLfo) }
+            } finally {
+                applyQueued.set(false)
             }
         }
     }
@@ -124,28 +160,32 @@ class DspForegroundService : Service() {
             val startNs = System.nanoTime()
             while (true) {
                 val st = DspRepository.state.value
-                val t = (System.nanoTime() - startNs) / 1_000_000_000.0
-                val tremorVal = if (st.tremor.enabled && st.tremor.rateHz > 0.1f) {
-                    val phase = (t * st.tremor.rateHz) % 1.0
-                    when (st.tremor.waveform) {
-                        "square" -> if (phase < 0.5) 1f else -1f
-                        "sawtooth" -> (phase * 2.0 - 1.0).toFloat()
-                        "seismic" -> (sin(phase * 2.0 * PI) * 0.7 + sin(phase * 6.0 * PI) * 0.3).toFloat()
-                        else -> sin(phase * 2.0 * PI).toFloat()
-                    }
-                } else 0f
-                val pulseVal = if (st.woofer.active && st.woofer.pulseHz > 0.1f) {
-                    abs(sin(t * st.woofer.pulseHz * PI)).toFloat()
-                } else 0f
-                val orbitVal = if (st.surround.orbitEnabled && st.surround.orbitRateHz > 0.04f) {
-                    ((sin(t * st.surround.orbitRateHz * 2.0 * PI) + 1.0) * 0.5).toFloat()
-                } else 0f
-                val toneLfoVal = if (st.toneGen.enabled && st.toneGen.lfoRateHz > 0.05f && st.toneGen.lfoDepth > 0.01f) {
-                    sin(t * st.toneGen.lfoRateHz * 2.0 * PI).toFloat()
-                } else 0f
+                // If internal PCM DSP is playing, LFO runs per-sample inside RealTimeDspProcessor!
+                // External apps still receive smooth 85ms LFO updates via SystemDspEngine.
+                if (!NativeAudioPlayer.ui.value.isTestLoopPlaying && !NativeAudioPlayer.isSoftwarePcmActive()) {
+                    val t = (System.nanoTime() - startNs) / 1_000_000_000.0
+                    val tremorVal = if (st.tremor.enabled && st.tremor.rateHz > 0.1f) {
+                        val phase = (t * st.tremor.rateHz) % 1.0
+                        when (st.tremor.waveform) {
+                            "square" -> if (phase < 0.5) 1f else -1f
+                            "sawtooth" -> (phase * 2.0 - 1.0).toFloat()
+                            "seismic" -> (sin(phase * 2.0 * PI) * 0.7 + sin(phase * 6.0 * PI) * 0.3).toFloat()
+                            else -> sin(phase * 2.0 * PI).toFloat()
+                        }
+                    } else 0f
+                    val pulseVal = if (st.woofer.active && st.woofer.pulseHz > 0.1f) {
+                        abs(sin(t * st.woofer.pulseHz * PI)).toFloat()
+                    } else 0f
+                    val orbitVal = if (st.surround.orbitEnabled && st.surround.orbitRateHz > 0.04f) {
+                        ((sin(t * st.surround.orbitRateHz * 2.0 * PI) + 1.0) * 0.5).toFloat()
+                    } else 0f
+                    val toneLfoVal = if (st.toneGen.enabled && st.toneGen.lfoRateHz > 0.05f && st.toneGen.lfoDepth > 0.01f) {
+                        sin(t * st.toneGen.lfoRateHz * 2.0 * PI).toFloat()
+                    } else 0f
 
-                engine.applyState(st, tremorVal, pulseVal, orbitVal, toneLfoVal)
-                delay(75L)
+                    scheduleApply(st, tremorVal, pulseVal, orbitVal, toneLfoVal)
+                }
+                delay(90L)
             }
         }
     }
@@ -154,27 +194,38 @@ class DspForegroundService : Service() {
         when (intent?.action) {
             ACTION_TOGGLE_DSP -> DspRepository.updateState { it.copy(bypassed = !it.bypassed) }
             ACTION_RESET_ZERO -> DspRepository.resetToZero()
-            ACTION_REFRESH_VISUALIZER -> {
-                engine.releaseVisualizer()
-                engine.ensureVisualizer()
+            ACTION_REFRESH_VISUALIZER -> dspExecutor.execute {
+                runCatching {
+                    engine.releaseVisualizer()
+                    engine.ensureVisualizer()
+                }
             }
-            ACTION_REATTACH_ALL -> engine.reattachAll()
+            ACTION_REATTACH_ALL -> dspExecutor.execute {
+                runCatching { engine.reattachAll() }
+            }
             ACTION_TOGGLE_HW_EQ -> {
                 val prefs = getSharedPreferences("vibralab_engine_prefs", Context.MODE_PRIVATE)
                 val next = !prefs.getBoolean("force_hw_eq", false)
                 prefs.edit().putBoolean("force_hw_eq", next).apply()
-                engine.setForceHwEq(next)
+                dspExecutor.execute { runCatching { engine.setForceHwEq(next) } }
             }
             ACTION_TOGGLE_COEXIST_MODE -> {
                 val prefs = getSharedPreferences("vibralab_engine_prefs", Context.MODE_PRIVATE)
                 val next = !prefs.getBoolean("coexist_mode", false)
                 prefs.edit().putBoolean("coexist_mode", next).apply()
-                engine.setCoexistMode(next)
+                dspExecutor.execute { runCatching { engine.setCoexistMode(next) } }
             }
-            ACTION_ATTACH_LOCAL_SESSION -> {
-                val sid = NativeAudioPlayer.ui.value.audioSessionId
-                if (sid > 0) engine.attachLocalPlayerSession(sid, DspRepository.state.value)
-                engine.ensureVisualizer()
+            ACTION_ATTACH_LOCAL_SESSION -> dspExecutor.execute {
+                val ui = NativeAudioPlayer.ui.value
+                val pcm = NativeAudioPlayer.isSoftwarePcmActive()
+                runCatching {
+                    if (ui.audioSessionId > 0 && !pcm) {
+                        engine.attachLocalPlayerSession(ui.audioSessionId, DspRepository.state.value)
+                    } else {
+                        engine.detachLocalPlayerSession()
+                    }
+                    if (!pcm) engine.ensureVisualizer()
+                }
             }
             ACTION_STOP_SERVICE -> {
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -189,7 +240,8 @@ class DspForegroundService : Service() {
         lfoJob?.cancel()
         unregisterPlaybackCallback()
         unregisterSessionReceiver()
-        engine.release()
+        dspExecutor.execute { runCatching { engine.release() } }
+        dspExecutor.shutdown()
         scope.cancel()
         super.onDestroy()
     }
@@ -247,9 +299,15 @@ class DspForegroundService : Service() {
         manager.createNotificationChannel(channel)
     }
 
-    private fun updateNotification() {
+    private fun maybeUpdateNotification(force: Boolean) {
+        val st = DspRepository.state.value
+        val key = "${st.bypassed}|${st.countActiveModules()}|${DspRepository.status.value.statusMessage}"
+        val now = System.currentTimeMillis()
+        if (!force && (key == lastNotifyKey || now - lastNotifyMs < 1200L)) return
+        lastNotifyKey = key
+        lastNotifyMs = now
         val manager = getSystemService(NotificationManager::class.java) ?: return
-        manager.notify(NOTIFICATION_ID, buildNotification(DspRepository.state.value))
+        runCatching { manager.notify(NOTIFICATION_ID, buildNotification(st)) }
     }
 
     private fun buildNotification(state: DspState): Notification {

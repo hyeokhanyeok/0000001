@@ -16,6 +16,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -31,6 +33,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.vibralab.dsp.audio.DspRepository
 import com.vibralab.dsp.audio.DspState
 import kotlin.math.log10
 import kotlin.math.max
@@ -60,36 +63,43 @@ private fun levelToDb(level: Float): Float {
 @Composable
 fun SpectrumCanvas(
     state: DspState,
-    fftBins: FloatArray,
     visualizerActive: Boolean,
     audioPlaying: Boolean,
     onToggleRouting: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val fftBins by DspRepository.fftBins.collectAsState()
+    val pcmLevels by DspRepository.pcmPeakLevels.collectAsState()
     val activeFocusHz = if (state.toneGen.enabled) state.toneGen.freqHz else state.woofer.freqHz
     val combinedCurve = state.computeCombinedDisplayCurve()
     val duckingWarning = state.bass.routingMode == "classic_ducking"
+    val hasPcmMeters = audioPlaying && pcmLevels.size >= 4 && pcmLevels[3] > 0.005f
 
-    val subLevel = if (fftBins.size >= 8 && visualizerActive) {
-        fftBins.slice(0..7).maxOrNull() ?: 0f
-    } else if (audioPlaying) {
-        (0.28f + (if (state.woofer.active) max(0f, state.woofer.gainDb) / 36f else 0f) + max(0f, state.bass.subLowDb) / 36f).coerceIn(0f, 1f)
-    } else 0.01f
+    val subLevel = when {
+        hasPcmMeters -> pcmLevels[0].coerceIn(0f, 1f)
+        fftBins.size >= 8 && visualizerActive -> fftBins.slice(0..7).maxOrNull() ?: 0f
+        audioPlaying -> (0.28f + (if (state.woofer.active) max(0f, state.woofer.gainDb) / 36f else 0f) + max(0f, state.bass.subLowDb) / 36f).coerceIn(0f, 1f)
+        else -> 0.01f
+    }
 
-    val vocalLevel = if (fftBins.size >= 24 && visualizerActive) {
-        fftBins.slice(12..23).maxOrNull() ?: 0f
-    } else if (audioPlaying) {
-        val duckDrop = if (duckingWarning) 0.16f else 0f
-        (0.24f - duckDrop + (state.vocalValue("parallelBoost") / 400f) + max(0f, state.vocalValue("masterVocalDb")) / 36f).coerceIn(0.05f, 1f)
-    } else 0.01f
+    val vocalLevel = when {
+        hasPcmMeters -> pcmLevels[1].coerceIn(0f, 1f)
+        fftBins.size >= 24 && visualizerActive -> fftBins.slice(12..23).maxOrNull() ?: 0f
+        audioPlaying -> {
+            val duckDrop = if (duckingWarning) 0.16f else 0f
+            (0.24f - duckDrop + (state.vocalValue("parallelBoost") / 400f) + max(0f, state.vocalValue("masterVocalDb")) / 36f).coerceIn(0.05f, 1f)
+        }
+        else -> 0.01f
+    }
 
-    val airLevel = if (fftBins.size >= 32 && visualizerActive) {
-        fftBins.slice(24..31).maxOrNull() ?: 0f
-    } else if (audioPlaying) {
-        (0.18f + max(0f, state.surround.airBrightnessDb) / 30f + max(0f, state.vocalValue("airDb")) / 36f).coerceIn(0.04f, 1f)
-    } else 0.01f
+    val airLevel = when {
+        hasPcmMeters -> pcmLevels[2].coerceIn(0f, 1f)
+        fftBins.size >= 32 && visualizerActive -> fftBins.slice(24..31).maxOrNull() ?: 0f
+        audioPlaying -> (0.18f + max(0f, state.surround.airBrightnessDb) / 30f + max(0f, state.vocalValue("airDb")) / 36f).coerceIn(0.04f, 1f)
+        else -> 0.01f
+    }
 
-    val peakLevel = max(subLevel, max(vocalLevel, airLevel))
+    val peakLevel = if (hasPcmMeters) pcmLevels[3].coerceIn(0f, 1f) else max(subLevel, max(vocalLevel, airLevel))
     val peakDb = levelToDb(peakLevel)
     val subDb = levelToDb(subLevel)
     val vocalDb = levelToDb(vocalLevel)

@@ -118,7 +118,6 @@ fun VibraLabAppScreen() {
     val state by DspRepository.state.collectAsState()
     val presets by DspRepository.presets.collectAsState()
     val status by DspRepository.status.collectAsState()
-    val fftBins by DspRepository.fftBins.collectAsState()
     val playerState by NativeAudioPlayer.ui.collectAsState()
 
     var selectedTab by remember { mutableIntStateOf(0) }
@@ -364,8 +363,7 @@ fun VibraLabAppScreen() {
                 item {
                     SpectrumCanvas(
                         state = state,
-                        fftBins = fftBins,
-                        visualizerActive = status.visualizerActive,
+                        visualizerActive = status.visualizerActive || playingAny,
                         audioPlaying = playingAny,
                         onToggleRouting = { mode ->
                             DspRepository.updateState { it.copy(bass = it.bass.copy(routingMode = mode)) }
