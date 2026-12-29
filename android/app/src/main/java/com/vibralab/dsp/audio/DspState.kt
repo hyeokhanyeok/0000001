@@ -706,6 +706,8 @@ data class DspEngineStatus(
     val loudnessActive: Boolean = false,
     val dumpPermissionGranted: Boolean = false,
     val forceHwEq: Boolean = false,
+    val coexistMode: Boolean = false,
+    val controlYielded: Boolean = false,
     val visualizerSessionId: Int = -1,
     val engineSummary: String = "Iniciando...",
     val lastError: String? = null,

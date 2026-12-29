@@ -7,6 +7,7 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
 import android.media.MediaPlayer
+import android.media.audiofx.AudioEffect
 import android.net.Uri
 import android.provider.OpenableColumns
 import kotlinx.coroutines.CoroutineScope
@@ -188,6 +189,7 @@ object NativeAudioPlayer {
                 setDataSource(ctx, Uri.parse(track.uriString))
                 setOnPreparedListener { player ->
                     val sid = player.audioSessionId
+                    broadcastSessionOpen(ctx, sid)
                     onSessionChanged?.invoke(sid)
                     DspForegroundService.start(ctx, DspForegroundService.ACTION_ATTACH_LOCAL_SESSION)
                     player.start()
@@ -318,6 +320,7 @@ object NativeAudioPlayer {
         }
 
         testTrack = track
+        broadcastSessionOpen(ctx, sessionId)
         onSessionChanged?.invoke(sessionId)
         DspForegroundService.start(ctx, DspForegroundService.ACTION_ATTACH_LOCAL_SESSION)
 
@@ -387,6 +390,7 @@ object NativeAudioPlayer {
     }
 
     private fun stopTestLoop() {
+        val prevSid = _ui.value.audioSessionId
         testLoopJob?.cancel()
         testLoopJob = null
         val t = testTrack
@@ -397,12 +401,14 @@ object NativeAudioPlayer {
             runCatching { t.release() }
         }
         if (_ui.value.isTestLoopPlaying) {
+            appContext?.let { broadcastSessionClose(it, prevSid) }
             _ui.value = _ui.value.copy(isTestLoopPlaying = false, audioSessionId = -1)
             onSessionChanged?.invoke(-1)
         }
     }
 
     private fun stopMediaPlayerOnly() {
+        val prevSid = _ui.value.audioSessionId
         progressJob?.cancel()
         progressJob = null
         val mp = mediaPlayer
@@ -412,8 +418,35 @@ object NativeAudioPlayer {
             runCatching { mp.release() }
         }
         if (_ui.value.isPlaying) {
+            appContext?.let { broadcastSessionClose(it, prevSid) }
             _ui.value = _ui.value.copy(isPlaying = false, audioSessionId = -1)
             onSessionChanged?.invoke(-1)
+        }
+    }
+
+    private fun broadcastSessionOpen(ctx: Context, sessionId: Int) {
+        if (sessionId <= 0) return
+        runCatching {
+            ctx.sendBroadcast(
+                Intent(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION).apply {
+                    putExtra(AudioEffect.EXTRA_AUDIO_SESSION, sessionId)
+                    putExtra(AudioEffect.EXTRA_PACKAGE_NAME, ctx.packageName)
+                    putExtra(AudioEffect.EXTRA_CONTENT_TYPE, AudioEffect.CONTENT_TYPE_MUSIC)
+                }
+            )
+        }
+    }
+
+    private fun broadcastSessionClose(ctx: Context, sessionId: Int) {
+        if (sessionId <= 0) return
+        runCatching {
+            ctx.sendBroadcast(
+                Intent(AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION).apply {
+                    putExtra(AudioEffect.EXTRA_AUDIO_SESSION, sessionId)
+                    putExtra(AudioEffect.EXTRA_PACKAGE_NAME, ctx.packageName)
+                    putExtra(AudioEffect.EXTRA_CONTENT_TYPE, AudioEffect.CONTENT_TYPE_MUSIC)
+                }
+            )
         }
     }
 

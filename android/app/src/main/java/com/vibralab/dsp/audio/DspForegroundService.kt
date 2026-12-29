@@ -45,14 +45,17 @@ class DspForegroundService : Service() {
     private val playbackCallback = object : AudioManager.AudioPlaybackCallback() {
         override fun onPlaybackConfigChanged(configs: List<AudioPlaybackConfiguration>) {
             // Re-apply effects whenever another app starts/changes audio playback!
-            engine.applyState(DspRepository.state.value)
-            updateNotification()
+            runCatching {
+                engine.applyState(DspRepository.state.value)
+                updateNotification()
+            }
         }
     }
 
     private val sessionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent == null) return
+            if (intent.getStringExtra(AudioEffect.EXTRA_PACKAGE_NAME) == packageName) return
             val sessionId = intent.getIntExtra(AudioEffect.EXTRA_AUDIO_SESSION, AudioEffect.ERROR_BAD_VALUE)
             if (sessionId <= 0) return
             when (intent.action) {
@@ -81,9 +84,9 @@ class DspForegroundService : Service() {
         registerSessionReceiver()
         registerPlaybackCallback()
 
-        val hwEqPref = getSharedPreferences("vibralab_engine_prefs", Context.MODE_PRIVATE)
-            .getBoolean("force_hw_eq", false)
-        engine.setForceHwEq(hwEqPref)
+        val enginePrefs = getSharedPreferences("vibralab_engine_prefs", Context.MODE_PRIVATE)
+        engine.setForceHwEq(enginePrefs.getBoolean("force_hw_eq", false))
+        engine.setCoexistMode(enginePrefs.getBoolean("coexist_mode", false))
 
         NativeAudioPlayer.setSessionListener { sid ->
             if (sid > 0) {
@@ -161,6 +164,12 @@ class DspForegroundService : Service() {
                 val next = !prefs.getBoolean("force_hw_eq", false)
                 prefs.edit().putBoolean("force_hw_eq", next).apply()
                 engine.setForceHwEq(next)
+            }
+            ACTION_TOGGLE_COEXIST_MODE -> {
+                val prefs = getSharedPreferences("vibralab_engine_prefs", Context.MODE_PRIVATE)
+                val next = !prefs.getBoolean("coexist_mode", false)
+                prefs.edit().putBoolean("coexist_mode", next).apply()
+                engine.setCoexistMode(next)
             }
             ACTION_ATTACH_LOCAL_SESSION -> {
                 val sid = NativeAudioPlayer.ui.value.audioSessionId
@@ -282,6 +291,7 @@ class DspForegroundService : Service() {
         const val ACTION_REFRESH_VISUALIZER = "com.vibralab.dsp.REFRESH_VISUALIZER"
         const val ACTION_REATTACH_ALL = "com.vibralab.dsp.REATTACH_ALL"
         const val ACTION_TOGGLE_HW_EQ = "com.vibralab.dsp.TOGGLE_HW_EQ"
+        const val ACTION_TOGGLE_COEXIST_MODE = "com.vibralab.dsp.TOGGLE_COEXIST_MODE"
         const val ACTION_ATTACH_LOCAL_SESSION = "com.vibralab.dsp.ATTACH_LOCAL_SESSION"
         const val ACTION_STOP_SERVICE = "com.vibralab.dsp.STOP_SERVICE"
 

@@ -449,6 +449,10 @@ fun VibraLabAppScreen() {
                 DspForegroundService.start(context, DspForegroundService.ACTION_TOGGLE_HW_EQ)
                 notice = if (status.forceHwEq) "Modo automático restaurado" else "HW Equalizer forzado (modo OEM)"
             },
+            onToggleCoexist = {
+                DspForegroundService.start(context, DspForegroundService.ACTION_TOGGLE_COEXIST_MODE)
+                notice = if (status.coexistMode) "Prioridad normal restaurada" else "Modo compatible activado para otros EQ/estudios"
+            },
             onCopyAdb = {
                 val cmd = "adb shell pm grant com.vibralab.dsp android.permission.DUMP"
                 clipboard.setText(AnnotatedString(cmd))

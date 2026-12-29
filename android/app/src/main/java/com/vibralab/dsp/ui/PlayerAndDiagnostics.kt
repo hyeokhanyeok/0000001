@@ -455,6 +455,7 @@ fun DiagnosticsDialog(
     status: DspEngineStatus,
     onReattach: () -> Unit,
     onToggleHwEq: () -> Unit,
+    onToggleCoexist: () -> Unit,
     onCopyAdb: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -515,6 +516,34 @@ fun DiagnosticsDialog(
                             checkedThumbColor = Color(0xFF0B0D11),
                             checkedTrackColor = StudioColors.Amber
                         )
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                        Text("Modo compatible (otros EQ/estudios)", color = StudioColors.Ink, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        Text("Usa prioridad segura para coexistir con Wavelet, Poweramp, Dolby o apps de estudio sin bloquearse.", color = StudioColors.Muted, fontSize = 11.sp, lineHeight = 15.sp)
+                    }
+                    Switch(
+                        checked = status.coexistMode,
+                        onCheckedChange = { onToggleCoexist() },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color(0xFF0B0D11),
+                            checkedTrackColor = StudioColors.Cyan
+                        )
+                    )
+                }
+
+                if (status.controlYielded) {
+                    Text(
+                        text = "Otra app de ecualizador o estudio tomó el control de este slot. VibraLab sigue activo sin fallar y recuperará el control al cerrarla o pulsar 'Re-enganchar motor'.",
+                        color = StudioColors.Amber,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp
                     )
                 }
 

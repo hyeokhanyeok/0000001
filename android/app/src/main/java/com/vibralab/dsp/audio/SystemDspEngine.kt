@@ -3,6 +3,7 @@ package com.vibralab.dsp.audio
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.media.audiofx.AudioEffect
 import android.media.audiofx.BassBoost
 import android.media.audiofx.DynamicsProcessing
 import android.media.audiofx.Equalizer
@@ -32,7 +33,8 @@ class SystemDspEngine(private val context: Context) {
         var lastPreEq: FloatArray? = null,
         var lastPreFreqs: FloatArray? = null,
         var lastPostEq: FloatArray? = null,
-        var lastDpError: String? = null
+        var lastDpError: String? = null,
+        var controlLostCount: Int = 0
     ) {
         fun release() {
             runCatching { dynamics?.release() }
@@ -57,6 +59,7 @@ class SystemDspEngine(private val context: Context) {
     private var globalAttached = false
     private var localPlayerSessionId: Int = -1
     private var forceHwEq: Boolean = false
+    private var coexistMode: Boolean = false
     private var currentState: DspState = DspState.zeroBaseline()
 
     fun setForceHwEq(enabled: Boolean) {
@@ -68,6 +71,12 @@ class SystemDspEngine(private val context: Context) {
             applyToEffects(it, currentState, 0f, 0f, 0f, 0f)
         }
         publishStatus()
+    }
+
+    fun setCoexistMode(enabled: Boolean) {
+        if (coexistMode == enabled) return
+        coexistMode = enabled
+        reattachAll()
     }
 
     fun attachGlobalSession(state: DspState) {
@@ -102,8 +111,31 @@ class SystemDspEngine(private val context: Context) {
             return
         }
 
+        // Cap dynamic app sessions so AudioFlinger HAL slots are never exhausted for other EQs/studio apps
+        if (sessionId > 0 && !isLocalPlayer) {
+            val dynamicIds = sessions.keys.filter { it > 0 && it != localPlayerSessionId }
+            if (dynamicIds.size >= MAX_APP_SESSIONS) {
+                val oldestId = dynamicIds.first()
+                sessions.remove(oldestId)?.release()
+            }
+        }
+
         val bundle = SessionEffects(sessionId)
-        val priority = if (isLocalPlayer) 10000 else Int.MAX_VALUE / 2
+        // Safe non-destructive priorities (never Int.MAX_VALUE / 2 which breaks other EQs & ROM HALs)
+        val priority = when {
+            isLocalPlayer -> 100
+            coexistMode -> 0
+            else -> 50
+        }
+
+        val controlListener = AudioEffect.OnControlStatusChangeListener { _, controlGranted ->
+            if (!controlGranted) {
+                bundle.controlLostCount++
+            } else {
+                bundle.controlLostCount = (bundle.controlLostCount - 1).coerceAtLeast(0)
+            }
+            publishStatus()
+        }
 
         // 1) Try DynamicsProcessing with cascading HAL-safe band configurations:
         //    Dual 32+32 -> Single 32 -> Single 16
@@ -126,7 +158,8 @@ class SystemDspEngine(private val context: Context) {
                     .setPreferredFrameDuration(10f)
                     .build()
                 val dp = DynamicsProcessing(priority, sessionId, cfg)
-                dp.enabled = !state.bypassed
+                dp.setControlStatusListener(controlListener)
+                if (dp.hasControl()) dp.enabled = !state.bypassed
                 bundle.dynamics = dp
                 bundle.dpPreBands = preCount
                 bundle.dpPostBands = postCount
@@ -140,7 +173,8 @@ class SystemDspEngine(private val context: Context) {
         // 2) Hardware Equalizer companion/fallback (works on almost all OEM ROMs!)
         runCatching {
             val eq = Equalizer(priority, sessionId)
-            eq.enabled = !state.bypassed
+            eq.setControlStatusListener(controlListener)
+            if (eq.hasControl()) eq.enabled = !state.bypassed
             bundle.equalizer = eq
         }.onFailure {
             Log.w(TAG, "Equalizer no disponible en sesión $sessionId: ${it.message}")
@@ -148,21 +182,27 @@ class SystemDspEngine(private val context: Context) {
 
         // 3) Hardware BassBoost
         runCatching {
-            bundle.bassBoost = BassBoost(priority, sessionId)
+            bundle.bassBoost = BassBoost(priority, sessionId).apply {
+                setControlStatusListener(controlListener)
+            }
         }.onFailure {
             Log.w(TAG, "BassBoost no disponible en sesión $sessionId: ${it.message}")
         }
 
         // 4) Hardware Virtualizer (Surround)
         runCatching {
-            bundle.virtualizer = Virtualizer(priority, sessionId)
+            bundle.virtualizer = Virtualizer(priority, sessionId).apply {
+                setControlStatusListener(controlListener)
+            }
         }.onFailure {
             Log.w(TAG, "Virtualizer no disponible en sesión $sessionId: ${it.message}")
         }
 
         // 5) Hardware LoudnessEnhancer (real audible output boost in millibels!)
         runCatching {
-            bundle.loudness = LoudnessEnhancer(sessionId)
+            bundle.loudness = LoudnessEnhancer(sessionId).apply {
+                setControlStatusListener(controlListener)
+            }
         }.onFailure {
             Log.w(TAG, "LoudnessEnhancer no disponible en sesión $sessionId: ${it.message}")
         }
@@ -240,9 +280,10 @@ class SystemDspEngine(private val context: Context) {
             state.masterComp.makeupGainDb * (state.masterComp.mix / 100f)
         } else 0f
 
-        // 1) DynamicsProcessing (per-band safe updates + min 20 Hz cutoff for HAL compatibility!)
+        // 1) DynamicsProcessing (per-band safe updates + min 20 Hz cutoff + hasControl() guard!)
         bundle.dynamics?.let { dp ->
             runCatching {
+                if (!dp.hasControl()) return@runCatching
                 dp.enabled = active
                 val inputGain = (masterDb + compMakeup * 0.4f).coerceIn(-24f, 12f)
                 dp.setInputGainAllChannelsTo(if (active) inputGain else 0f)
@@ -389,6 +430,7 @@ class SystemDspEngine(private val context: Context) {
         // 2) Hardware Equalizer fallback (used automatically if DP is null OR as companion boost on basic OEM HALs)
         bundle.equalizer?.let { eq ->
             runCatching {
+                if (!eq.hasControl()) return@runCatching
                 val useHardwareEq = active && (bundle.dynamics == null || forceHwEq)
                 eq.enabled = useHardwareEq
                 if (useHardwareEq) {
@@ -418,6 +460,7 @@ class SystemDspEngine(private val context: Context) {
         // 3) Hardware BassBoost driven by woofer + bassBus + cabinet air pressure + tremor LFO
         bundle.bassBoost?.let { bb ->
             runCatching {
+                if (!bb.hasControl()) return@runCatching
                 val bassEnergy = (
                     (if (state.woofer.active) max(0f, state.woofer.gainDb) * 52f else 0f) +
                         max(0f, state.bass.subLowDb) * 42f +
@@ -434,6 +477,7 @@ class SystemDspEngine(private val context: Context) {
         // 4) Hardware Virtualizer (Surround width, Haas delay, Reverb mix & Orbit LFO)
         bundle.virtualizer?.let { vz ->
             runCatching {
+                if (!vz.hasControl()) return@runCatching
                 val widthExtra = max(0f, state.surround.width - 100f) * 8f
                 val haasFactor = (state.surround.haasDelayMs / 35f) * 420f
                 val revFactor = state.surround.reverbMix * 420f
@@ -447,6 +491,7 @@ class SystemDspEngine(private val context: Context) {
         // 5) LoudnessEnhancer (real hardware gain boost in millibels — makes Loud/Makeup unmistakably audible!)
         bundle.loudness?.let { le ->
             runCatching {
+                if (!le.hasControl()) return@runCatching
                 val wooferBoostDb = if (state.woofer.active) max(0f, state.woofer.gainDb) * 0.25f else 0f
                 val boostDb = (max(0f, masterDb) + max(0f, compMakeup * 0.4f) + max(0f, state.bass.makeupBoostDb * 0.5f) + wooferBoostDb)
                     .coerceIn(0f, 12f)
@@ -525,8 +570,13 @@ class SystemDspEngine(private val context: Context) {
             primary?.equalizer != null -> "HW Equalizer (${primary.equalizer?.numberOfBands} bandas)"
             else -> "No disponible"
         }
+        val yielded = primary != null && (
+            (runCatching { primary.dynamics?.hasControl() }.getOrNull() == false) ||
+                (primary.dynamics == null && runCatching { primary.equalizer?.hasControl() }.getOrNull() == false)
+            )
         val msg = when {
             currentState.bypassed -> "Bypass activo (audio original)"
+            yielded -> "Compartiendo sesión con otro EQ/estudio · $dpLabel"
             localPlayerSessionId > 0 -> "Reproductor local #$localPlayerSessionId · $dpLabel"
             globalAttached && appSessions > 0 -> "Global + $appSessions app(s) · $dpLabel"
             globalAttached -> "Sesión 0 (global) · $dpLabel"
@@ -549,6 +599,8 @@ class SystemDspEngine(private val context: Context) {
                 loudnessActive = primary?.loudness != null,
                 dumpPermissionGranted = dumpGranted,
                 forceHwEq = forceHwEq,
+                coexistMode = coexistMode,
+                controlYielded = yielded,
                 visualizerSessionId = visualizerSessionId,
                 engineSummary = dpLabel,
                 lastError = primary?.lastDpError,
@@ -579,5 +631,6 @@ class SystemDspEngine(private val context: Context) {
 
     companion object {
         private const val TAG = "VibraLabDspEngine"
+        private const val MAX_APP_SESSIONS = 12
     }
 }
