@@ -34,6 +34,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -212,7 +213,7 @@ fun VibraLabAppScreen() {
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(StudioColors.Bg)
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
@@ -276,22 +277,22 @@ fun VibraLabAppScreen() {
                     .fillMaxWidth()
                     .background(StudioColors.Bg)
                     .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 TABS.forEachIndexed { idx, title ->
                     val sel = selectedTab == idx
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
+                            .clip(RoundedCornerShape(8.dp))
                             .background(if (sel) StudioColors.Amber else Color.Transparent)
                             .clickable { selectedTab = idx }
-                            .padding(horizontal = 11.dp, vertical = 6.dp)
+                            .padding(horizontal = 14.dp, vertical = 8.dp)
                     ) {
                         Text(
                             text = title,
                             color = if (sel) Color(0xFF0B0D11) else Color(0xFF9AA3B5),
-                            fontSize = 12.sp,
+                            fontSize = 13.sp,
                             fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium
                         )
                     }
@@ -302,7 +303,7 @@ fun VibraLabAppScreen() {
             // Main scrollable workspace (SpectrumDeck + TransportBar + Active Tab Panel)
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(bottom = 32.dp)
+                contentPadding = PaddingValues(bottom = 44.dp)
             ) {
                 // Transient notice or needed Android permission chips
                 if (notice != null || !ignoringBattery || !hasRecordPerm || needsNotifPerm) {
@@ -312,7 +313,7 @@ fun VibraLabAppScreen() {
                                 .fillMaxWidth()
                                 .background(Color(0xFF0E1218))
                                 .horizontalScroll(rememberScrollState())
-                                .padding(horizontal = 12.dp, vertical = 5.dp),
+                                .padding(horizontal = 16.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
@@ -393,12 +394,12 @@ fun VibraLabAppScreen() {
                         onNotice = { notice = it }
                     )
                     HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
-                    Spacer(Modifier.height(10.dp))
+                    Spacer(Modifier.height(16.dp))
                 }
 
                 // Active Tab Panel
                 item {
-                    Box(modifier = Modifier.padding(horizontal = 12.dp)) {
+                    Box(modifier = Modifier.padding(horizontal = 16.dp)) {
                         when (selectedTab) {
                             0 -> WooferTabPanel(state)
                             1 -> SurroundTabPanel(state)
@@ -464,7 +465,10 @@ fun VibraLabAppScreen() {
             titleContentColor = StudioColors.Ink,
             title = { Text("Exportar / Importar JSON v2", fontWeight = FontWeight.Bold) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
                     Text(
                         text = "100% compatible con VibraLab Web y Nativo: exporta o importa todos los 18 woofer, tone, graves, tremor, caja, surround, 16 tambores, 12 platillos, 24 voces, compresor, 32 EQ y presets.",
                         color = StudioColors.Muted,

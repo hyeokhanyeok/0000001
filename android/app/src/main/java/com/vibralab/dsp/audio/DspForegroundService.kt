@@ -108,6 +108,7 @@ class DspForegroundService : Service() {
         val needsLfo = !state.bypassed && (
             (state.tremor.enabled && state.tremor.rateHz > 0.1f && state.tremor.depth > 0.02f) ||
                 (state.woofer.active && state.woofer.pulseHz > 0.1f) ||
+                (state.toneGen.enabled && state.toneGen.lfoRateHz > 0.05f && state.toneGen.lfoDepth > 0.01f) ||
                 (state.surround.orbitEnabled && state.surround.orbitRateHz > 0.04f)
             )
         if (!needsLfo) {
@@ -136,8 +137,11 @@ class DspForegroundService : Service() {
                 val orbitVal = if (st.surround.orbitEnabled && st.surround.orbitRateHz > 0.04f) {
                     ((sin(t * st.surround.orbitRateHz * 2.0 * PI) + 1.0) * 0.5).toFloat()
                 } else 0f
+                val toneLfoVal = if (st.toneGen.enabled && st.toneGen.lfoRateHz > 0.05f && st.toneGen.lfoDepth > 0.01f) {
+                    sin(t * st.toneGen.lfoRateHz * 2.0 * PI).toFloat()
+                } else 0f
 
-                engine.applyState(st, tremorVal, pulseVal, orbitVal)
+                engine.applyState(st, tremorVal, pulseVal, orbitVal, toneLfoVal)
                 delay(75L)
             }
         }

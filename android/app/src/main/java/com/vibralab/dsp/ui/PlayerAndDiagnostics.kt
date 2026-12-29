@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -18,6 +17,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -40,6 +40,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -59,10 +60,6 @@ private fun formatTrackMs(ms: Int): String {
     return String.format("%d:%02d", m, s)
 }
 
-/**
- * Mirrors the exact web Song Transport Bar & Persistent Library strip (#0F1218)
- * plus compact Maestro volume, quick Save/Load preset, and Export/Import JSON trigger.
- */
 @Composable
 fun SongTransportBar(
     state: DspState,
@@ -83,15 +80,15 @@ fun SongTransportBar(
         modifier = Modifier
             .fillMaxWidth()
             .background(Color(0xFF0F1218))
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Row 1: Transport buttons (mirrors web App.tsx exact labels)
+        // Row 1: Primary transport buttons
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             if (hasTracks) {
@@ -108,9 +105,9 @@ fun SongTransportBar(
                     }
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = StudioColors.Amber),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                modifier = Modifier.height(32.dp),
-                shape = RoundedCornerShape(6.dp)
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                modifier = Modifier.height(38.dp),
+                shape = RoundedCornerShape(8.dp)
             ) {
                 Text(
                     text = when {
@@ -119,7 +116,7 @@ fun SongTransportBar(
                         else -> "▶ Reproducir"
                     },
                     color = Color(0xFF0B0D11),
-                    fontSize = 11.sp,
+                    fontSize = 12.sp,
                     fontWeight = FontWeight.Bold
                 )
             }
@@ -154,7 +151,7 @@ fun SongTransportBar(
             }
         }
 
-        // Row 2: Active track label or hint + error
+        // Row 2: Active track label
         val trackText = when {
             playerState.error != null -> playerState.error
             playerState.isTestLoopPlaying -> "Pista demo estéreo (sub 38 Hz + batería + voz) · Sesión #${playerState.audioSessionId}"
@@ -169,8 +166,9 @@ fun SongTransportBar(
                 else -> StudioColors.Muted
             },
             fontFamily = FontFamily.Monospace,
-            fontSize = 10.sp,
-            maxLines = 1,
+            fontSize = 11.sp,
+            lineHeight = 16.sp,
+            maxLines = 2,
             overflow = TextOverflow.Ellipsis
         )
 
@@ -179,13 +177,13 @@ fun SongTransportBar(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
                     text = formatTrackMs(playerState.positionMs),
                     color = StudioColors.Muted,
                     fontFamily = FontFamily.Monospace,
-                    fontSize = 10.sp
+                    fontSize = 11.sp
                 )
                 Slider(
                     value = playerState.positionMs.toFloat().coerceIn(0f, playerState.durationMs.toFloat()),
@@ -196,24 +194,24 @@ fun SongTransportBar(
                         activeTrackColor = StudioColors.Amber,
                         inactiveTrackColor = Color(0xFF262E3B)
                     ),
-                    modifier = Modifier.weight(1f).height(24.dp)
+                    modifier = Modifier.weight(1f)
                 )
                 Text(
                     text = formatTrackMs(playerState.durationMs),
                     color = StudioColors.Muted,
                     fontFamily = FontFamily.Monospace,
-                    fontSize = 10.sp
+                    fontSize = 11.sp
                 )
             }
         }
 
-        // Row 3: Maestro volume + Save preset + Load + Exportar / Importar
+        // Row 3: Maestro volume
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text("Maestro", color = StudioColors.Muted, fontSize = 10.sp)
+            Text("Maestro", color = StudioColors.Muted, fontSize = 12.sp, fontWeight = FontWeight.Medium)
             Slider(
                 value = state.masterVol.coerceIn(0f, 1.25f),
                 onValueChange = { v -> DspRepository.updateState { it.copy(masterVol = v) } },
@@ -223,39 +221,41 @@ fun SongTransportBar(
                     activeTrackColor = StudioColors.Amber,
                     inactiveTrackColor = Color(0xFF262E3B)
                 ),
-                modifier = Modifier.weight(1f).height(24.dp)
+                modifier = Modifier.weight(1f)
             )
             Text(
                 text = "${(state.masterVol * 100f).toInt()}%",
                 color = StudioColors.Ink,
                 fontFamily = FontFamily.Monospace,
-                fontSize = 10.sp,
-                modifier = Modifier.width(34.dp)
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.width(42.dp)
             )
         }
 
+        // Row 4: Unclipped Guardar preset + Guardar / Cargar / Exportar
+        OutlinedTextField(
+            value = presetInput,
+            onValueChange = { presetInput = it },
+            placeholder = { Text("Nombre para guardar preset...", fontSize = 12.sp, color = StudioColors.Muted) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth().height(52.dp),
+            textStyle = TextStyle(color = StudioColors.Ink, fontSize = 13.sp),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = StudioColors.Amber,
+                unfocusedBorderColor = StudioColors.Border,
+                focusedContainerColor = StudioColors.Bg,
+                unfocusedContainerColor = StudioColors.Bg
+            )
+        )
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState()),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            OutlinedTextField(
-                value = presetInput,
-                onValueChange = { presetInput = it },
-                placeholder = { Text("Guardar preset...", fontSize = 10.sp, color = StudioColors.Muted) },
-                singleLine = true,
-                modifier = Modifier.width(138.dp).height(46.dp),
-                textStyle = androidx.compose.ui.text.TextStyle(color = StudioColors.Ink, fontSize = 11.sp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = StudioColors.Amber,
-                    unfocusedBorderColor = StudioColors.Border,
-                    focusedContainerColor = StudioColors.Bg,
-                    unfocusedContainerColor = StudioColors.Bg
-                )
-            )
-            TransportOutlineButton(label = "Guardar", active = false) {
+            TransportOutlineButton(label = "Guardar preset", active = false) {
                 val name = presetInput.trim()
                 if (name.isEmpty()) {
                     onNotice("Escribe un nombre para guardar")
@@ -272,19 +272,19 @@ fun SongTransportBar(
             }
             Box(
                 modifier = Modifier
-                    .height(32.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(StudioColors.Amber.copy(alpha = 0.12f))
-                    .border(1.dp, StudioColors.Amber.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+                    .height(38.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(StudioColors.Amber.copy(alpha = 0.14f))
+                    .border(1.dp, StudioColors.Amber.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
                     .clickable { onOpenTransferModal() }
-                    .padding(horizontal = 10.dp),
+                    .padding(horizontal = 14.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
                     text = "Exportar / Importar",
                     color = StudioColors.Amber,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
                 )
             }
         }
@@ -294,22 +294,22 @@ fun SongTransportBar(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
+                    .clip(RoundedCornerShape(10.dp))
                     .background(StudioColors.Bg)
-                    .border(1.dp, StudioColors.Border, RoundedCornerShape(8.dp))
+                    .border(1.dp, StudioColors.Border, RoundedCornerShape(10.dp))
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Canciones guardadas en este dispositivo", color = StudioColors.Muted, fontSize = 10.sp)
+                    Text("Canciones guardadas en este dispositivo", color = StudioColors.Muted, fontSize = 11.sp)
                     Text(
                         text = "+ Agregar más",
                         color = StudioColors.Amber,
-                        fontSize = 10.sp,
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.clickable { onUploadClick() }
                     )
@@ -322,25 +322,25 @@ fun SongTransportBar(
                             .fillMaxWidth()
                             .background(if (isCurrent) StudioColors.Amber.copy(alpha = 0.12f) else Color.Transparent)
                             .clickable { NativeAudioPlayer.playIndex(idx) }
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Row(
                             modifier = Modifier.weight(1f),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Text(
                                 text = String.format("%02d", idx + 1),
                                 color = StudioColors.Muted,
                                 fontFamily = FontFamily.Monospace,
-                                fontSize = 10.sp
+                                fontSize = 11.sp
                             )
                             Text(
                                 text = track.title,
                                 color = if (isCurrent) StudioColors.Amber else StudioColors.Ink,
-                                fontSize = 12.sp,
+                                fontSize = 13.sp,
                                 fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -349,10 +349,10 @@ fun SongTransportBar(
                         Text(
                             text = "×",
                             color = StudioColors.Muted,
-                            fontSize = 16.sp,
+                            fontSize = 18.sp,
                             modifier = Modifier
                                 .clickable { NativeAudioPlayer.removeTrack(idx) }
-                                .padding(horizontal = 6.dp)
+                                .padding(horizontal = 8.dp)
                         )
                     }
                     if (idx < playerState.tracks.lastIndex) {
@@ -370,34 +370,41 @@ fun SongTransportBar(
             titleContentColor = StudioColors.Ink,
             title = { Text("Cargar Preset Guardado", fontWeight = FontWeight.Bold) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
                     presets.forEach { preset ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
+                                .clip(RoundedCornerShape(10.dp))
                                 .background(StudioColors.SurfaceRaised)
-                                .border(1.dp, StudioColors.Border, RoundedCornerShape(8.dp))
+                                .border(1.dp, StudioColors.Border, RoundedCornerShape(10.dp))
                                 .clickable {
                                     DspRepository.replaceState(preset.state.copy(bypassed = false))
                                     showPresetsPicker = false
                                     onNotice("Preset aplicado: ${preset.name}")
                                 }
-                                .padding(10.dp),
+                                .padding(12.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
                                 Text(preset.name, color = StudioColors.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                                Text("${preset.state.countActiveModules()} módulos · ${preset.state.woofer.freqHz.toInt()} Hz", color = StudioColors.Muted, fontSize = 10.sp)
+                                Text(
+                                    "${preset.state.countActiveModules()} módulos · ${preset.state.woofer.freqHz.toInt()} Hz",
+                                    color = StudioColors.Muted,
+                                    fontSize = 11.sp
+                                )
                             }
                             Text(
                                 text = "Borrar",
                                 color = StudioColors.Danger,
-                                fontSize = 11.sp,
+                                fontSize = 12.sp,
                                 modifier = Modifier
                                     .clickable { DspRepository.deletePreset(preset.id) }
-                                    .padding(horizontal = 6.dp, vertical = 4.dp)
+                                    .padding(horizontal = 8.dp, vertical = 6.dp)
                             )
                         }
                     }
@@ -421,22 +428,22 @@ private fun TransportOutlineButton(
 ) {
     Box(
         modifier = Modifier
-            .height(32.dp)
-            .clip(RoundedCornerShape(6.dp))
+            .height(38.dp)
+            .clip(RoundedCornerShape(8.dp))
             .background(if (active) activeAccent.copy(alpha = 0.16f) else Color(0xFF161A23))
             .border(
                 1.dp,
                 if (active) activeAccent.copy(alpha = 0.7f) else StudioColors.Border,
-                RoundedCornerShape(6.dp)
+                RoundedCornerShape(8.dp)
             )
             .clickable { onClick() }
-            .padding(horizontal = 10.dp),
+            .padding(horizontal = 12.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
             text = label,
             color = if (active) activeAccent else StudioColors.Ink,
-            fontSize = 11.sp,
+            fontSize = 12.sp,
             fontWeight = FontWeight.Medium,
             maxLines = 1
         )
@@ -457,12 +464,16 @@ fun DiagnosticsDialog(
         titleContentColor = StudioColors.Ink,
         title = { Text("Diagnóstico Motor Nativo Android", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 Text(
                     text = status.statusMessage,
                     color = if (status.dspActive) StudioColors.Emerald else StudioColors.Amber,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    lineHeight = 17.sp
                 )
                 DiagRow("DynamicsProcessing (32/MBC/Lim)", status.dynamicsActive)
                 DiagRow("HW Equalizer (fallback/OEM)", status.equalizerActive)
@@ -470,7 +481,11 @@ fun DiagnosticsDialog(
                 DiagRow("Virtualizer 3D hardware", status.virtualizerActive)
                 DiagRow("LoudnessEnhancer (boost mB)", status.loudnessActive)
                 DiagRow("Sesión Global (0) enlazada", status.globalAttached)
-                DiagRow("Reproductor local directo", status.localSessionId > 0, if (status.localSessionId > 0) "#${status.localSessionId}" else "Inactivo")
+                DiagRow(
+                    "Reproductor local directo",
+                    status.localSessionId > 0,
+                    if (status.localSessionId > 0) "#${status.localSessionId}" else "Inactivo"
+                )
                 DiagRow("Permiso DUMP (ADB)", status.dumpPermissionGranted)
 
                 if (status.lastError != null) {
@@ -478,7 +493,7 @@ fun DiagnosticsDialog(
                         text = "Error HAL: ${status.lastError}",
                         color = StudioColors.Danger,
                         fontFamily = FontFamily.Monospace,
-                        fontSize = 10.sp
+                        fontSize = 11.sp
                     )
                 }
 
@@ -489,9 +504,9 @@ fun DiagnosticsDialog(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                        Text("Forzar HW Equalizer (OEM)", color = StudioColors.Ink, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                        Text("Actívalo si Xiaomi/Samsung ignora DynamicsProcessing", color = StudioColors.Muted, fontSize = 10.sp)
+                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                        Text("Forzar HW Equalizer (OEM)", color = StudioColors.Ink, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        Text("Actívalo si Xiaomi/Samsung ignora DynamicsProcessing", color = StudioColors.Muted, fontSize = 11.sp, lineHeight = 15.sp)
                     }
                     Switch(
                         checked = status.forceHwEq,
@@ -506,10 +521,11 @@ fun DiagnosticsDialog(
                 Text(
                     text = "Nota Android 12–15 sin root: algunas apps (Spotify/YouTube) bloquean la sesión global 0. Para garantizar 100% de potencia usa 'Pista demo' o 'Subir canción' dentro de VibraLab. Para ampliar compatibilidad global desde PC:",
                     color = StudioColors.Muted,
-                    fontSize = 10.sp
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp
                 )
                 OutlinedButton(onClick = onCopyAdb, modifier = Modifier.fillMaxWidth()) {
-                    Text("Copiar comando ADB DUMP", color = StudioColors.Cyan, fontSize = 11.sp)
+                    Text("Copiar comando ADB DUMP", color = StudioColors.Cyan, fontSize = 12.sp)
                 }
             }
         },
@@ -536,20 +552,24 @@ private fun DiagRow(label: String, ok: Boolean, detail: String? = null) {
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.weight(1f).padding(end = 8.dp)
+        ) {
             Box(
                 modifier = Modifier
-                    .size(7.dp)
+                    .size(8.dp)
                     .clip(CircleShape)
                     .background(if (ok) StudioColors.Emerald else StudioColors.Muted.copy(alpha = 0.5f))
             )
-            Text(label, color = StudioColors.Ink, fontSize = 11.sp)
+            Text(label, color = StudioColors.Ink, fontSize = 12.sp)
         }
         Text(
             text = detail ?: if (ok) "ON" else "OFF",
             color = if (ok) StudioColors.Emerald else StudioColors.Muted,
             fontFamily = FontFamily.Monospace,
-            fontSize = 10.sp,
+            fontSize = 11.sp,
             fontWeight = FontWeight.SemiBold
         )
     }

@@ -296,7 +296,7 @@ object PresetCodec {
         val toneObj = obj.optJSONObject("toneGen")
         val toneGen = ToneGeneratorParams(
             enabled = toneObj?.optBoolean("enabled", false) ?: false,
-            freqHz = (toneObj?.optDouble("freqHz", 36.0) ?: 36.0).toFloat().coerceIn(16f, 200f),
+            freqHz = (toneObj?.optDouble("freqHz", 36.0) ?: 36.0).toFloat().coerceIn(16f, 12000f),
             waveform = toneObj?.optString("waveform", "sine")?.ifBlank { "sine" } ?: "sine",
             gainDb = (toneObj?.optDouble("gainDb", 0.0) ?: 0.0).toFloat().coerceIn(-12f, 12f),
             harmonics2 = (toneObj?.optDouble("harmonics2", 0.0) ?: 0.0).toFloat().coerceIn(0f, 1f),

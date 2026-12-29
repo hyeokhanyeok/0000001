@@ -226,6 +226,14 @@ data class Eq32PresetMeta(
     val gains: List<Float>
 )
 
+data class SequencerPatternPreset(
+    val id: String,
+    val name: String,
+    val bpm: Int,
+    val drumBoosts: Map<String, Float>,
+    val cymbalBoosts: Map<String, Float>
+)
+
 // Exact 18 Woofer presets from web VibraLab
 val WOOFER_EFFECT_PRESETS: List<WooferEffectPreset> = listOf(
     // SUBWOOFER (6)
@@ -366,6 +374,38 @@ val EQ_32_PRESETS: List<Eq32PresetMeta> = listOf(
     Eq32PresetMeta("warm-smooth", "Cálido / Suave", listOf(1f, 1.5f, 2f, 2.5f, 3f, 3f, 2.5f, 2f, 1.5f, 1.5f, 1f, 1f, 0.5f, 0.5f, 0f, 0f, 0f, 0f, -0.5f, -0.5f, -1f, -1f, -1.5f, -1.5f, -2f, -2f, -2.5f, -2.5f, -3f, -3f, -3.5f, -4f))
 )
 
+// Exact 4 rhythm presets matching web src/audio/presets.ts SEQUENCER_PATTERNS
+val SEQUENCER_PATTERNS: List<SequencerPatternPreset> = listOf(
+    SequencerPatternPreset(
+        id = "reggaeton-sub",
+        name = "Reggaetón Sub",
+        bpm = 96,
+        drumBoosts = mapOf("drum-01" to 6.5f, "drum-04" to 5.5f, "drum-11" to 4.0f, "drum-13" to 3.0f),
+        cymbalBoosts = mapOf("cym-01" to 3.5f, "cym-03" to 2.5f)
+    ),
+    SequencerPatternPreset(
+        id = "club-boom",
+        name = "Club Boom",
+        bpm = 126,
+        drumBoosts = mapOf("drum-02" to 6.5f, "drum-01" to 5.0f, "drum-12" to 4.0f, "drum-07" to 3.5f),
+        cymbalBoosts = mapOf("cym-01" to 3.0f, "cym-03" to 3.5f, "cym-05" to 3.0f)
+    ),
+    SequencerPatternPreset(
+        id = "trap-808",
+        name = "Trap 808",
+        bpm = 140,
+        drumBoosts = mapOf("drum-01" to 7.0f, "drum-04" to 6.0f, "drum-11" to 3.5f, "drum-12" to 4.5f),
+        cymbalBoosts = mapOf("cym-01" to 4.0f, "cym-02" to 3.0f, "cym-10" to 3.0f)
+    ),
+    SequencerPatternPreset(
+        id = "estadio-taiko",
+        name = "Estadio Taiko",
+        bpm = 112,
+        drumBoosts = mapOf("drum-03" to 6.5f, "drum-05" to 5.5f, "drum-06" to 4.5f, "drum-16" to 5.0f),
+        cymbalBoosts = mapOf("cym-06" to 3.5f, "cym-08" to 3.0f, "cym-12" to 4.0f)
+    )
+)
+
 data class DspState(
     val bypassed: Boolean = false,
     val autoStartOnBoot: Boolean = true,
@@ -432,7 +472,11 @@ data class DspState(
      * Bass Bus, Tremor LFO, Cabinet (6 types), Surround tonal cues, 16 Drums, 12 Cymbals,
      * and all 24 Vocal parameters.
      */
-    fun computePostEq32Bands(tremorLfoFactor: Float = 0f, wooferPulseFactor: Float = 0f): FloatArray {
+    fun computePostEq32Bands(
+        tremorLfoFactor: Float = 0f,
+        wooferPulseFactor: Float = 0f,
+        toneLfoFactor: Float = 0f
+    ): FloatArray {
         val out = FloatArray(32)
         if (bypassed) return out
         val preset = WOOFER_EFFECT_PRESETS.firstOrNull { it.id == woofer.selectedEffectId }
@@ -460,10 +504,13 @@ data class DspState(
 
             // 2) Tone harmonic shimmer layer (eq shaping around chosen sub frequency)
             if (toneGen.enabled && abs(toneGen.gainDb) > 0.05f) {
-                db += bell(f, toneGen.freqHz, 0.45f, toneGen.gainDb.coerceIn(-6f, 8f) * 0.7f)
-                if (toneGen.harmonics2 > 0.01f) db += bell(f, toneGen.freqHz * 2f, 0.4f, toneGen.harmonics2 * 3f)
-                if (toneGen.harmonics3 > 0.01f) db += bell(f, toneGen.freqHz * 3f, 0.4f, toneGen.harmonics3 * 2.2f)
-                if (toneGen.harmonics4 > 0.01f) db += bell(f, toneGen.freqHz * 4f, 0.4f, toneGen.harmonics4 * 1.8f)
+                val toneLfoMod = if (toneGen.lfoRateHz > 0.05f && toneGen.lfoDepth > 0.01f) {
+                    1f + (toneLfoFactor * 0.35f * toneGen.lfoDepth)
+                } else 1f
+                db += bell(f, toneGen.freqHz, 0.45f, toneGen.gainDb.coerceIn(-6f, 12f) * 0.78f * toneLfoMod)
+                if (toneGen.harmonics2 > 0.01f) db += bell(f, (toneGen.freqHz * 2f).coerceAtMost(19500f), 0.4f, toneGen.harmonics2 * 3.2f)
+                if (toneGen.harmonics3 > 0.01f) db += bell(f, (toneGen.freqHz * 3f).coerceAtMost(19500f), 0.4f, toneGen.harmonics3 * 2.4f)
+                if (toneGen.harmonics4 > 0.01f) db += bell(f, (toneGen.freqHz * 4f).coerceAtMost(19500f), 0.4f, toneGen.harmonics4 * 1.9f)
             }
 
             // 3) Bass Bus (Sub Low, Low Punch, Upper Bass, Crossover, Harmonics, Drive, Makeup)
@@ -524,26 +571,39 @@ data class DspState(
             if (surround.distance > 0.05f && f >= 5000f) {
                 db -= surround.distance * 3.8f * ((ln(f / 5000.0) / ln(20000.0 / 5000.0)).toFloat().coerceIn(0f, 1f))
             }
+            if (surround.reverbMix > 0.04f) {
+                when (surround.roomType) {
+                    "car" -> db += bell(f, 52f, 0.8f, surround.reverbMix * 3.2f)
+                    "bedroom" -> db += bell(f, 160f, 0.7f, surround.reverbMix * 1.4f)
+                    "hall" -> db += bell(f, 340f, 0.9f, surround.reverbMix * 1.6f)
+                    "cathedral" -> db += bell(f, 260f, 1.0f, surround.reverbMix * 2.2f) + bell(f, 8000f, 0.8f, surround.reverbMix * 1.8f)
+                    "garage" -> db += bell(f, 680f, 0.75f, surround.reverbMix * 2.4f)
+                }
+            }
 
-            // 7) 16 Drums (pitch-scaled frequency, gainDb, Q, subWeight, attack, drive)
+            // 7) 16 Drums (pitch-scaled frequency, gainDb, Q, decay, subWeight, attack, drive)
             for (d in drums) {
                 if (!d.enabled) continue
                 val hasEffect = abs(d.gainDb) > 0.05f || d.subWeight > 0.02f || d.drive > 0.02f
                 if (!hasEffect) continue
                 val center = (d.basePitchHz * d.pitch).coerceIn(20f, 4000f)
-                val oct = (1.25f / d.q.coerceIn(0.5f, 8f)).coerceIn(0.22f, 1.0f)
+                val decayWidth = (d.decay.coerceIn(0.1f, 3.0f) * 0.14f)
+                val oct = ((1.25f / d.q.coerceIn(0.5f, 8f)) + decayWidth).coerceIn(0.22f, 1.1f)
                 if (abs(d.gainDb) > 0.05f) db += bell(f, center, oct, d.gainDb)
-                if (d.subWeight > 0.02f && f <= 95f) db += d.subWeight * 3.5f * bellWeight(f, 48f, 0.85f)
+                if (d.subWeight > 0.02f && f <= 95f) db += d.subWeight * 3.8f * bellWeight(f, 48f, 0.85f)
                 if (d.attack > 0.55f && abs(d.gainDb) > 0.1f) {
-                    db += bell(f, d.toneHz.coerceIn(250f, 8000f), 0.55f, d.gainDb * 0.2f * d.attack)
+                    db += bell(f, d.toneHz.coerceIn(250f, 8000f), 0.55f, d.gainDb * 0.22f * d.attack)
+                }
+                if (d.drive > 0.05f) {
+                    db += bell(f, (center * 2f).coerceIn(80f, 3200f), 0.65f, d.drive * 2.2f)
                 }
             }
 
-            // 8) 12 Cymbals (pitch-scaled frequency, gainDb, Q, brightness, attack)
+            // 8) 12 Cymbals (pitch-scaled frequency, gainDb, Q, brightness, decay, attack)
             for (c in cymbals) {
                 if (!c.enabled || abs(c.gainDb) < 0.05f) continue
                 val center = (c.baseFreqHz * c.pitch).coerceIn(500f, 19000f)
-                val oct = (1.25f / c.q.coerceIn(0.5f, 8f)).coerceIn(0.22f, 1.0f)
+                val oct = ((1.25f / c.q.coerceIn(0.5f, 8f)) + (c.decay.coerceIn(0.05f, 3.5f) * 0.08f)).coerceIn(0.22f, 1.05f)
                 val brightScale = 0.65f + c.brightness * 0.5f
                 db += bell(f, center, oct, c.gainDb * brightScale)
             }

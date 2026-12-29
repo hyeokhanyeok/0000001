@@ -65,7 +65,7 @@ class SystemDspEngine(private val context: Context) {
             it.lastPreEq = null
             it.lastPreFreqs = null
             it.lastPostEq = null
-            applyToEffects(it, currentState, 0f, 0f, 0f)
+            applyToEffects(it, currentState, 0f, 0f, 0f, 0f)
         }
         publishStatus()
     }
@@ -97,7 +97,7 @@ class SystemDspEngine(private val context: Context) {
     fun attachSession(sessionId: Int, state: DspState = currentState, isLocalPlayer: Boolean = false) {
         currentState = state
         sessions[sessionId]?.let {
-            applyToEffects(it, state, 0f, 0f, 0f)
+            applyToEffects(it, state, 0f, 0f, 0f, 0f)
             publishStatus()
             return
         }
@@ -172,7 +172,7 @@ class SystemDspEngine(private val context: Context) {
         if (hasAny) {
             sessions[sessionId] = bundle
             if (sessionId == 0) globalAttached = true
-            applyToEffects(bundle, state, 0f, 0f, 0f)
+            applyToEffects(bundle, state, 0f, 0f, 0f, 0f)
         } else {
             bundle.release()
         }
@@ -203,14 +203,15 @@ class SystemDspEngine(private val context: Context) {
         state: DspState,
         tremorLfoFactor: Float = 0f,
         wooferPulseFactor: Float = 0f,
-        orbitLfoFactor: Float = 0f
+        orbitLfoFactor: Float = 0f,
+        toneLfoFactor: Float = 0f
     ) {
         currentState = state
         if (sessions.isEmpty()) {
             attachSession(0, state, isLocalPlayer = false)
         } else {
             sessions.values.forEach {
-                applyToEffects(it, state, tremorLfoFactor, wooferPulseFactor, orbitLfoFactor)
+                applyToEffects(it, state, tremorLfoFactor, wooferPulseFactor, orbitLfoFactor, toneLfoFactor)
             }
         }
         ensureVisualizer()
@@ -222,11 +223,12 @@ class SystemDspEngine(private val context: Context) {
         state: DspState,
         tremorLfoFactor: Float,
         wooferPulseFactor: Float,
-        orbitLfoFactor: Float
+        orbitLfoFactor: Float,
+        toneLfoFactor: Float
     ) {
         val active = !state.bypassed
         val pre = state.computePreEq32Bands()
-        val post = state.computePostEq32Bands(tremorLfoFactor, wooferPulseFactor)
+        val post = state.computePostEq32Bands(tremorLfoFactor, wooferPulseFactor, toneLfoFactor)
         val combined32 = FloatArray(32) { i -> (pre[i] + post[i]).coerceIn(-18f, 18f) }
 
         val masterDb = if (state.masterVol <= 0.001f) {
